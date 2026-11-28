@@ -1,0 +1,7 @@
+.vs/
+x64/
+*.user
+*.ipch
+*.obj
+*.pdb
+*.ilk
