@@ -129,6 +129,253 @@ namespace Aimbot {
         SendInput(2, in, sizeof(INPUT));
     }
 
+    // ---- camera output ---------------------------------------------------
+    // the camera path owns its own rotation. it is seeded once from the real
+    // camera on press and then converged with a time-based exponential, so the
+    // game's controller cannot pull it backwards and the speed is frame rate
+    // independent. writing from the live matrix every frame is what made the
+    // first attempt feel mushy.
+    struct Quat { float w, x, y, z; };
+
+    struct CamState {
+        bool active = false;
+        Quat cur{ 1.0f, 0.0f, 0.0f, 0.0f };
+        LONGLONG last = 0;
+    };
+
+    inline CamState cam;
+    inline int savedCamType = -1;
+
+    inline void ReleaseCam()
+    {
+        cam.active = false;
+        cam.last = 0;
+    }
+
+    inline Quat QNorm(Quat q)
+    {
+        const float m = sqrtf(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+        if (m <= 1e-6f) return Quat{ 1.0f, 0.0f, 0.0f, 0.0f };
+        const float k = 1.0f / m;
+        return Quat{ q.w * k, q.x * k, q.y * k, q.z * k };
+    }
+
+    // column-major in: m[0..2] right, m[3..5] up, m[6..8] back
+    inline Quat QFromMat(const float* m)
+    {
+        const float m00 = m[0], m01 = m[3], m02 = m[6];
+        const float m10 = m[1], m11 = m[4], m12 = m[7];
+        const float m20 = m[2], m21 = m[5], m22 = m[8];
+        const float tr = m00 + m11 + m22;
+        Quat q{};
+        if (tr > 0.0f) {
+            const float s = sqrtf(tr + 1.0f) * 2.0f;
+            q.w = 0.25f * s;
+            q.x = (m21 - m12) / s;
+            q.y = (m02 - m20) / s;
+            q.z = (m10 - m01) / s;
+        }
+        else if (m00 > m11 && m00 > m22) {
+            const float s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
+            q.w = (m21 - m12) / s;
+            q.x = 0.25f * s;
+            q.y = (m01 + m10) / s;
+            q.z = (m02 + m20) / s;
+        }
+        else if (m11 > m22) {
+            const float s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
+            q.w = (m02 - m20) / s;
+            q.x = (m01 + m10) / s;
+            q.y = 0.25f * s;
+            q.z = (m12 + m21) / s;
+        }
+        else {
+            const float s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
+            q.w = (m10 - m01) / s;
+            q.x = (m02 + m20) / s;
+            q.y = (m12 + m21) / s;
+            q.z = 0.25f * s;
+        }
+        return QNorm(q);
+    }
+
+    inline void QToMat(const Quat& q, float* m)
+    {
+        const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+        const float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+        const float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+        m[0] = 1.0f - 2.0f * (yy + zz); m[1] = 2.0f * (xy + wz);       m[2] = 2.0f * (xz - wy);
+        m[3] = 2.0f * (xy - wz);        m[4] = 1.0f - 2.0f * (xx + zz); m[5] = 2.0f * (yz + wx);
+        m[6] = 2.0f * (xz + wy);        m[7] = 2.0f * (yz - wx);       m[8] = 1.0f - 2.0f * (xx + yy);
+    }
+
+    inline Quat QSlerp(Quat a, Quat b, float t)
+    {
+        if (t >= 1.0f) return QNorm(b);
+
+        float d = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+        if (d < 0.0f) {
+            b.w = -b.w; b.x = -b.x; b.y = -b.y; b.z = -b.z;
+            d = -d;
+        }
+        if (d > 0.9995f) {
+            return QNorm(Quat{
+                a.w + (b.w - a.w) * t, a.x + (b.x - a.x) * t,
+                a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t });
+        }
+        const float th = acosf(std::clamp(d, -1.0f, 1.0f));
+        const float sn = sinf(th);
+        if (fabsf(sn) < 1e-6f) return b;
+        const float ka = sinf((1.0f - t) * th) / sn;
+        const float kb = sinf(t * th) / sn;
+        return QNorm(Quat{
+            a.w * ka + b.w * kb, a.x * ka + b.x * kb,
+            a.y * ka + b.y * kb, a.z * ka + b.z * kb });
+    }
+
+    // back = -dir, right = up_world x back, up = back x right
+    inline bool QBasis(const RBX::Vec3& dir, Quat& out)
+    {
+        const RBX::Vec3 back{ -dir.X, -dir.Y, -dir.Z };
+        const RBX::Vec3 upWorld{ 0.0f, 1.0f, 0.0f };
+
+        RBX::Vec3 right{
+            upWorld.Y * back.Z - upWorld.Z * back.Y,
+            upWorld.Z * back.X - upWorld.X * back.Z,
+            upWorld.X * back.Y - upWorld.Y * back.X };
+
+        const float rl = sqrtf(right.X * right.X + right.Y * right.Y + right.Z * right.Z);
+        if (rl < 1e-4f) {
+            right = RBX::Vec3{ 1.0f, 0.0f, 0.0f };
+        }
+        else {
+            right.X /= rl; right.Y /= rl; right.Z /= rl;
+        }
+
+        const RBX::Vec3 up{
+            back.Y * right.Z - back.Z * right.Y,
+            back.Z * right.X - back.X * right.Z,
+            back.X * right.Y - back.Y * right.X };
+
+        float m[9] = {
+            right.X, right.Y, right.Z,
+            up.X,    up.Y,    up.Z,
+            back.X,  back.Y,  back.Z };
+        out = QFromMat(m);
+        return true;
+    }
+
+    // 6 = Scriptable. stops the camera controller overwriting our rotation.
+    // re-asserted every frame because plenty of games set CameraType back to
+    // Custom on their own schedule.
+    inline void HoldCameraType(bool on)
+    {
+        if (Globals::camera.Addr == 0) return;
+        const uintptr_t a = Globals::camera.Addr + Offsets::Camera::CameraType;
+
+        if (on) {
+            if (savedCamType < 0) savedCamType = memory->read<int>(a);
+            if (memory->read<int>(a) != 6) memory->write<int>(a, 6);
+        }
+        else if (savedCamType >= 0) {
+            if (memory->read<int>(a) == 6) memory->write<int>(a, savedCamType);
+            savedCamType = -1;
+        }
+    }
+
+    inline RBX::RbxInstance PickPart(RBX::RbxInstance character, uintptr_t rootAddr);
+    inline void UpdateTrack(RBX::Vec3 pos);
+    inline float LeadTime(RBX::Vec3 pos);
+
+    inline bool TargetWorldPos(uintptr_t charAddr, uintptr_t rootAddr, RBX::Vec3& out)
+    {
+        RBX::RbxInstance part = PickPart(RBX::RbxInstance(charAddr), rootAddr);
+        if (part.Addr == 0) return false;
+
+        RBX::Vec3 pos = part.GetPos();
+        UpdateTrack(pos);
+
+        const float lead = (std::min)(LeadTime(pos), 0.06f);
+        if (lead > 0.0f) {
+            pos.X += g_vel.X * lead;
+            pos.Y += g_vel.Y * lead;
+            pos.Z += g_vel.Z * lead;
+        }
+
+        out = pos;
+        return true;
+    }
+
+    inline void RunCameraAim()
+    {
+        if (Globals::camera.Addr == 0) { ReleaseCam(); return; }
+
+        LARGE_INTEGER now{}, freq{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+
+        // seed once from the real camera, then own the rotation
+        if (!cam.active) {
+            const rbx::matrix3_t cur = memory->read<rbx::matrix3_t>(Globals::camera.Addr + Offsets::Camera::Rotation);
+            cam.cur = QFromMat(cur.data);
+            cam.active = true;
+            cam.last = now.QuadPart;
+            dbgState = 5;
+            return;
+        }
+
+        float dt = static_cast<float>(now.QuadPart - cam.last) / static_cast<float>(freq.QuadPart);
+        cam.last = now.QuadPart;
+        dt = std::clamp(dt, 0.0005f, 0.1f);
+
+        // our own writes are what should be in memory. if it reads back far from
+        // where we put it, something else moved the camera, so follow it
+        {
+            const rbx::matrix3_t live = memory->read<rbx::matrix3_t>(Globals::camera.Addr + Offsets::Camera::Rotation);
+
+            const Quat seen = QFromMat(live.data);
+            const float dot = fabsf(seen.w * cam.cur.w + seen.x * cam.cur.x +
+                seen.y * cam.cur.y + seen.z * cam.cur.z);
+
+            if (dot < 0.6f) {
+                cam.cur = seen;
+                cam.last = now.QuadPart;
+                dbgState = 9;
+                return;
+            }
+        }
+
+        RBX::Vec3 target{};
+        if (!TargetWorldPos(lockedCharAddr, lockedRootAddr, target)) { dbgState = 6; return; }
+
+        const RBX::Vec3 camPos = memory->read<RBX::Vec3>(Globals::camera.Addr + Offsets::Camera::Position);
+        RBX::Vec3 dir{ target.X - camPos.X, target.Y - camPos.Y, target.Z - camPos.Z };
+
+        const float len = sqrtf(dir.X * dir.X + dir.Y * dir.Y + dir.Z * dir.Z);
+        if (len < 0.05f) { dbgState = 3; return; }
+        dir.X /= len; dir.Y /= len; dir.Z /= len;
+
+        Quat want{};
+        QBasis(dir, want);
+
+        // smoothing slider 0..20 maps to a 0..0.2s time constant. 0 is a hard snap.
+        float alpha = 1.0f;
+        if (smoothingOn && variables::Aimbot::smoothing > 0.0f) {
+            const float tau = std::clamp(variables::Aimbot::smoothing / 20.0f, 0.0f, 1.0f) * 0.20f;
+            alpha = tau <= 0.0001f ? 1.0f : 1.0f - expf(-dt / tau);
+        }
+        cam.cur = QSlerp(cam.cur, want, alpha);
+
+        // one 36 byte write, not nine 4 byte writes. a matrix caught halfway
+        // through by the game thread is not orthonormal and sends the camera
+        // somewhere random.
+        rbx::matrix3_t out{};
+        QToMat(cam.cur, out.data);
+        memory->write<rbx::matrix3_t>(Globals::camera.Addr + Offsets::Camera::Rotation, out);
+
+        dbgState = 8;
+    }
+
     inline void ClearLock()
     {
         lockedPlayerAddr = 0;
@@ -144,6 +391,7 @@ namespace Aimbot {
     {
         ClearLock();
         RestoreAccel();
+        ReleaseCam();
     }
 
     inline float GetDistance2D(RBX::Vec2 a, RBX::Vec2 b) {
@@ -366,6 +614,9 @@ namespace Aimbot {
         while (g_run.load()) {
             if (!variables::Aimbot::enabled || !Instant()) { virtValid = false; Sleep(2); continue; }
 
+            // camera mode is driven from the render thread, not here
+            if (variables::Aimbot::aimMethod != 0) { virtValid = false; Sleep(2); continue; }
+
             // the cache belongs to the render thread, so the lock addresses are
             // read here but never validated against the vector
             const uintptr_t chAddr = lockedCharAddr;
@@ -488,14 +739,21 @@ namespace Aimbot {
         EnsureStarted();
 
         if (!variables::Aimbot::enabled) { dbgState = 0; Release(); return; }
-        if (variables::Aimbot::aimbotKey <= 0) { dbgState = 2; ClearLock(); RestoreAccel(); return; }
+        if (variables::Aimbot::aimbotKey <= 0) { dbgState = 2; ClearLock(); RestoreAccel(); ReleaseCam(); return; }
 
-        if (!KeyDown()) { dbgState = 1; Release(); return; }
+        const bool cameraMode = variables::Aimbot::aimMethod == 1;
+        const bool holding = KeyDown();
+
+        // engaged for the whole time camera mode is selected, so the controller
+        // is already out of the way before you press the key
+        HoldCameraType(cameraMode && variables::Aimbot::cameraScriptable);
+
+        if (!holding) { dbgState = 1; Release(); return; }
 
         if (lockedPlayerAddr != 0 && !RefreshLock())
             ClearLock();
 
-        DisableAccel();
+        if (!cameraMode) DisableAccel();
 
         const bool instant = Instant();
 
@@ -579,6 +837,7 @@ namespace Aimbot {
                     accY = 0.0f;
                     g_track.valid = false;
                     g_vel = RBX::Vec3{};
+                    ReleaseCam();
                 }
                 dbgDist = best;
             }
@@ -596,8 +855,11 @@ namespace Aimbot {
 
         if (unlockOnKill && lockedCharAddr != 0 && Dead(RBX::RbxInstance(lockedCharAddr))) {
             ClearLock();
+            ReleaseCam();
             return;
         }
+
+        if (cameraMode) { RunCameraAim(); return; }
 
         if (instant) return;
 

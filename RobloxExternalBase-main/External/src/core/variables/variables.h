@@ -15,6 +15,7 @@ namespace variables {
         inline int aimTarget = 0;
         inline int aimMethod = 0;
         inline int aimbotKey = 2;
+        inline bool cameraScriptable = true;
     }
 
     namespace ESP {
