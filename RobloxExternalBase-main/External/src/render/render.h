@@ -14,6 +14,7 @@
 #include "../../src/core/config/apply.h"
 #include "../../src/core/config/whitelist.h"
 #include "../../src/core/features/aimbot/aimbot.h"
+#include "../../src/core/features/test/test.h"
 #include "../../src/core/variables/variables.h"
 #include "../../src/core/globals/globals.h"
 #include "../../src/core/cache/cache.h"
@@ -82,6 +83,10 @@ inline void Panic()
     variables::Exploits::animation_changer = false;
     variables::ESP::enabled = false;
     variables::Aimbot::enabled = false;
+    Test::cfg.camAim = false;
+    Test::cfg.trigOn = false;
+    Test::cfg.hitbox = false;
+    Test::cfg.move = false;
     Skin::killswitch = true;
 
     Aimbot::Stop();
@@ -689,6 +694,110 @@ public:
                     else {
                         ImGui::TextDisabled("idle / run / walk / jump / fall");
                     }
+                    ImGui::EndTable();
+                }
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Test")) {
+                if (ImGui::BeginTable("##test", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextColumn();
+                    Section("Camera aim (no SendInput)");
+                    ImGui::Checkbox("Enable camera aim", &Test::cfg.camAim);
+                    if (Test::cfg.camAim) {
+                        const char* parts[] = { "Head", "Root", "Closest" };
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::Combo("##cpart", &Test::cfg.camPart, parts, 3);
+
+                        const char* methods[] = { "Cursor", "Distance", "Screen centre" };
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::Combo("##cmeth", &Test::cfg.camMethod, methods, 3);
+
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##cfov", &Test::cfg.camFov, 10.0f, 800.0f, "FOV  %.0f");
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##csnap", &Test::cfg.camSnap, 1.0f, 100.0f, "Snap  %.0f%%");
+
+                        if (variables::waitingForKey && variables::keyToRebind == &Test::cfg.camKey) {
+                            ImGui::Button("press any key", ImVec2(-1, 0));
+
+                            if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+                                variables::waitingForKey = false;
+                                variables::keyToRebind = nullptr;
+                                Sleep(150);
+                            }
+                            else {
+                                for (int vk = 1; vk <= 254; ++vk) {
+                                    if (vk == VK_ESCAPE) continue;
+                                    if (GetAsyncKeyState(vk) & 0x8000) {
+                                        Test::cfg.camKey = vk;
+                                        variables::waitingForKey = false;
+                                        variables::keyToRebind = nullptr;
+                                        Sleep(150);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        else if (ImGui::Button("Bind camera key", ImVec2(-1, 0))) {
+                            variables::waitingForKey = true;
+                            variables::keyToRebind = &Test::cfg.camKey;
+                        }
+
+                        ImGui::TextDisabled("turn the normal aimbot off first");
+                        ImGui::TextDisabled("holds better in first person");
+                    }
+
+                    Section("Prediction");
+                    ImGui::Checkbox("Lead moving targets", &Test::cfg.predict);
+                    if (Test::cfg.predict) {
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##pms", &Test::cfg.predictMs, 0.0f, 200.0f, "Lead  %.0f ms");
+                    }
+                    ImGui::Checkbox("Air bone", &Test::cfg.airBone);
+                    ImGui::TextDisabled("air bone snaps to head while falling");
+
+                    ImGui::TableNextColumn();
+                    Section("Per-part trigger");
+                    ImGui::Checkbox("Enable", &Test::cfg.trigOn);
+                    if (Test::cfg.trigOn) {
+                        const char* tparts[] = { "Head", "Root", "Torso" };
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::Combo("##tpart", &Test::cfg.trigPart, tparts, 3);
+
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##tfov", &Test::cfg.trigFov, 2.0f, 200.0f, "Radius  %.0f px");
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##tdelay", &Test::cfg.trigDelay, 0.0f, 800.0f, "Delay  %.0f ms");
+                        ImGui::Checkbox("Team check", &Test::cfg.trigTeam);
+
+                        static const char* kn[] = { "Always", "LMB", "RMB", "E", "Q", "F", "C", "X" };
+                        static const int kc[] = { 0, VK_LBUTTON, VK_RBUTTON, 'E', 'Q', 'F', 'C', 'X' };
+                        int sel = 0;
+                        for (int i = 0; i < IM_ARRAYSIZE(kc); ++i) if (kc[i] == Test::cfg.trigKey) { sel = i; break; }
+                        ImGui::SetNextItemWidth(-1);
+                        if (ImGui::Combo("##tkey", &sel, kn, IM_ARRAYSIZE(kn)))
+                            Test::cfg.trigKey = kc[sel];
+                    }
+
+                    Section("Hitbox");
+                    ImGui::Checkbox("Resize target hitboxes", &Test::cfg.hitbox);
+                    if (Test::cfg.hitbox) {
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##hbs", &Test::cfg.hitboxScale, 1.0f, 6.0f, "Scale  %.2f");
+                        ImGui::TextDisabled("head + root, restored on uncheck");
+                    }
+
+                    Section("Movement");
+                    ImGui::Checkbox("Override speed / jump", &Test::cfg.move);
+                    if (Test::cfg.move) {
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##tws", &Test::cfg.speed, 16.0f, 200.0f, "Speed  %.0f");
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::SliderFloat("##tjp", &Test::cfg.jump, 50.0f, 200.0f, "Jump  %.0f");
+                    }
+
+                    ImGui::TextDisabled("state %d", Test::dbg);
                     ImGui::EndTable();
                 }
                 ImGui::EndTabItem();

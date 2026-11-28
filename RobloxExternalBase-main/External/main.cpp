@@ -17,6 +17,7 @@
 #include "src/core/features/visuals/visuals.h"
 #include "src/core/features/aimbot/aimbot.h"
 #include "src/core/features/exploits/exploits.h"
+#include "src/core/features/test/test.h"
 #include "src/render/render.h"
 #include "src/sdk/offsets_remote.h"
 #include "src/sdk/client_version.h"
@@ -297,6 +298,7 @@ std::int32_t main(int argc, char** argv)
 		// when the feature is off, so a stale hold can't leave it disabled
 		Aimbot::RunAimbot(viewMatrix);
 		Aimbot::RunTrigger(viewMatrix);
+		Test::Run(viewMatrix);
 		if (variables::ESP::enabled) Visuals::RenderESP(drawList, viewMatrix);
 
 		overlay.EndFrame();
