@@ -3,6 +3,7 @@
 #include "../../../../src/sdk/window.h"
 #include "../../../../src/core/cache/cache.h"
 #include "../../../../src/core/variables/variables.h"
+#include "../../../../src/render/chams_target.h"
 #include "../../../../ext/imgui/imgui.h"
 #include <string>
 #include <string_view>
@@ -13,8 +14,6 @@
 #include <unordered_map>
 
 namespace Visuals {
-    // no gui for this. one number, raise if it still trails, lower if it runs
-    // ahead of people and snaps back
     inline constexpr float espLeadMs = 30.0f;
 
     inline constexpr float kMaxLeadStuds = 12.0f;
@@ -22,6 +21,12 @@ namespace Visuals {
     inline constexpr float kWorldVelMax = 4.0f;
     inline constexpr float kWorldAlphaUp = 0.35f;
     inline constexpr float kWorldAlphaDown = 0.50f;
+
+    // fill is drawn opaque into an offscreen target, then composited once at this
+    // alpha, so the body stays visible through it and overlaps never stack
+    inline constexpr ImU32 kChamsFill = IM_COL32(150, 130, 235, 255);
+    inline constexpr ImU32 kChamsEdge = IM_COL32(248, 248, 255, 220);
+    inline constexpr int   kChamsTintAlpha = 165;
 
     struct RootSample
     {
@@ -46,8 +51,6 @@ namespace Visuals {
         return hz;
     }
 
-    // part slots. r6 folds its single segment parts onto the upper slots, so the
-    // drawing code is one set of index pairs per rig instead of a name lookup
     enum : int {
         P_HEAD = 0, P_TORSO, P_UPPER_TORSO, P_LOWER_TORSO,
         P_L_UP_ARM, P_L_LO_ARM, P_L_HAND,
@@ -64,9 +67,6 @@ namespace Visuals {
         uint64_t at = 0;
     };
 
-    // one child list walk per character instead of two walks per bone per frame.
-    // the walk was the expensive part; the addresses themselves only change on
-    // respawn, so the entry is rebuilt on a slow tick and on a missing root
     inline std::unordered_map<uintptr_t, Bones> g_bones;
 
     inline const Bones& GetBones(RBX::RbxInstance character)
@@ -122,7 +122,7 @@ namespace Visuals {
     {
         bool ok = false;
         uintptr_t prim = 0;
-        RBX::Vec3 pos{}, right{}, up{}, look{};
+        RBX::Vec3 pos{}, right{}, up{}, look{}, size{};
     };
 
     struct PartFrame
@@ -130,12 +130,55 @@ namespace Visuals {
         uint64_t frame = 0;
         bool r6 = false;
         PartSample s[P_COUNT];
+        std::vector<PartSample> extra;
     };
 
-    // every live part read for one character, once per frame. the skeleton, the
-    // chams and the box all consume this instead of each doing their own reads,
-    // which is what turns 28 position reads into 16
     inline std::unordered_map<uintptr_t, PartFrame> g_partFrames;
+
+    inline void CollectExtra(RBX::RbxInstance node, int depth, PartFrame& f, const Bones& b)
+    {
+        if (depth > 3 || f.extra.size() >= 16) return;
+
+        for (auto& child : node.GetChildList()) {
+            if (f.extra.size() >= 16) return;
+
+            bool isBody = false;
+            for (int i = 0; i < P_COUNT; ++i)
+                if (b.part[i] == child.Addr) { isBody = true; break; }
+            if (isBody) continue;
+
+            const uintptr_t prim = child.GetPrimitivePtr();
+            if (prim == 0) { CollectExtra(child, depth + 1, f, b); continue; }
+
+            const RBX::CFrame cf = child.GetCFrame();
+            const RBX::Vec3 pos = cf.GetPosition();
+            const RBX::Vec3 size = memory->read<RBX::Vec3>(prim + Offsets::Primitive::Size);
+
+            if (!std::isfinite(pos.X) || !std::isfinite(pos.Y) || !std::isfinite(pos.Z)) continue;
+            if (!std::isfinite(size.X) || !std::isfinite(size.Y) || !std::isfinite(size.Z)) continue;
+            if (size.X < 0.02f || size.Y < 0.02f || size.Z < 0.02f) continue;
+            if (size.X > 12.0f || size.Y > 12.0f || size.Z > 12.0f) continue;
+
+            if (f.s[P_HRP].ok) {
+                const RBX::Vec3 hrp = f.s[P_HRP].pos;
+                const float ddx = pos.X - hrp.X;
+                const float ddy = pos.Y - hrp.Y;
+                const float ddz = pos.Z - hrp.Z;
+                if (ddx * ddx + ddy * ddy + ddz * ddz > 81.0f) continue;
+            }
+
+            PartSample s{};
+            s.ok = true;
+            s.prim = prim;
+            s.pos = pos;
+            s.size = size;
+            s.right = cf.GetRightVector();
+            s.up = cf.GetUpVector();
+            s.look = cf.GetLookVector();
+
+            f.extra.push_back(s);
+        }
+    }
 
     inline PartFrame& SampleParts(RBX::RbxInstance character)
     {
@@ -167,9 +210,13 @@ namespace Visuals {
             s.right = cf.GetRightVector();
             s.up = cf.GetUpVector();
             s.look = cf.GetLookVector();
+            s.size = memory->read<RBX::Vec3>(prim + Offsets::Primitive::Size);
             s.prim = prim;
             s.ok = true;
         }
+
+        f.extra.clear();
+        CollectExtra(character, 0, f, b);
 
         return f;
     }
@@ -219,13 +266,6 @@ namespace Visuals {
         drawList->AddCircle(centre, radius, IM_COL32(255, 255, 255, 190), 0, 1.5f);
     }
 
-    // oriented box built from the root part's own axes, so it turns with the
-    // character instead of staying screen aligned. corners come from world
-    // positions, so the lead applies to it like everything else
-    // oriented box built from the root part's own axes, so it turns with the
-    // character instead of staying screen aligned. width and depth are measured
-    // from the limb positions, so the arms end up inside it instead of poking
-    // out the sides
     inline void Draw3DBox(ImDrawList* drawList, const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
         const PartFrame& frame, const RBX::Vec3& rootPos, const RBX::Vec3& topPos,
         const RBX::Vec3& bottomPos, const RBX::Vec3& worldOffset, ImU32 color, float thickness)
@@ -252,9 +292,6 @@ namespace Visuals {
 
         const float halfH = std::fabs(topPos.Y - bottomPos.Y) * 0.5f;
 
-        // every part supports the box, so an outstretched arm widens it. the
-        // offset is horizontal only, because a limb tilted up or down must not
-        // stretch the box along an axis it is not actually out on
         static const int bound[] = {
             P_HEAD, P_TORSO, P_UPPER_TORSO, P_LOWER_TORSO,
             P_L_UP_ARM, P_L_LO_ARM, P_L_HAND, P_R_UP_ARM, P_R_LO_ARM, P_R_HAND,
@@ -262,7 +299,6 @@ namespace Visuals {
         };
 
         float halfW = halfH * 0.34f;
-        float halfD = halfH * 0.22f;
 
         for (int idx : bound) {
             const PartSample& s = frame.s[idx];
@@ -271,8 +307,6 @@ namespace Visuals {
             const float dx = s.pos.X - rootPos.X;
             const float dz = s.pos.Z - rootPos.Z;
 
-            // the limb positions already carry the span, so nothing here depends
-            // on a size read succeeding. a readable size can only widen it
             float pad = 0.5f;
             if (s.prim != 0) {
                 const RBX::Vec3 size = memory->read<RBX::Vec3>(s.prim + Offsets::Primitive::Size);
@@ -285,11 +319,8 @@ namespace Visuals {
             if (alongR > halfW) halfW = alongR;
         }
 
-        // bounds scale with the body, so a scaled avatar gets a proportionally
-        // wider box instead of hitting a fixed ceiling below its own arms
         halfW = std::clamp(halfW, halfH * 0.52f, halfH * 1.40f);
-        // depth follows the width, so the box stays a body shape instead of a cube
-        halfD = halfW * 0.50f;
+        const float halfD = halfW * 0.50f;
 
         RBX::Vec3 corner[8];
         for (int i = 0; i < 8; ++i) {
@@ -324,13 +355,43 @@ namespace Visuals {
         }
     }
 
-    // part silhouettes only. corners come from each part's own cframe so the fill
-    // follows the part rather than its world axis box, and no edge is stroked so
-    // it reads as a body overlay instead of a stack of rectangles
-    inline void DrawChams(ImDrawList* drawList, const PartFrame& frame,
-        const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
-        ImU32 fill, const RBX::Vec3& worldOffset = RBX::Vec3{})
+    inline bool PointInPoly(const ImVec2& p, const std::vector<ImVec2>& poly)
     {
+        bool inside = false;
+        const size_t n = poly.size();
+
+        for (size_t i = 0, j = n - 1; i < n; j = i++) {
+            const ImVec2& a = poly[i];
+            const ImVec2& b = poly[j];
+
+            if (((a.y > p.y) != (b.y > p.y)) &&
+                (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x))
+                inside = !inside;
+        }
+
+        return inside;
+    }
+
+    inline ImDrawList* g_chamsList = nullptr;
+    inline std::vector<std::vector<ImVec2>> g_chamPolys;
+
+    inline void PrepareChams()
+    {
+        g_chamPolys.clear();
+
+        if (!g_chamsList) g_chamsList = new ImDrawList(ImGui::GetDrawListSharedData());
+
+        g_chamsList->_ResetForNewFrame();
+        g_chamsList->PushTextureID(ImGui::GetIO().Fonts->TexID);
+        g_chamsList->PushClipRect(ImVec2(0.0f, 0.0f), ImGui::GetIO().DisplaySize, false);
+    }
+
+    // fills only, into the offscreen list
+    inline void DrawChams(const PartFrame& frame, const RBX::Mat4& viewMatrix,
+        const RBX::Vec2& dimensions, const RBX::Vec3& worldOffset = RBX::Vec3{})
+    {
+        if (!g_chamsList) return;
+
         static const int r6[] = { P_HEAD, P_TORSO, P_L_UP_ARM, P_R_UP_ARM, P_L_UP_LEG, P_R_UP_LEG };
         static const int r15[] = {
             P_HEAD, P_UPPER_TORSO, P_LOWER_TORSO, P_L_UP_ARM, P_L_LO_ARM, P_L_HAND,
@@ -341,22 +402,21 @@ namespace Visuals {
         const int* list = frame.r6 ? r6 : r15;
         const int count = frame.r6 ? 6 : 15;
 
-        std::vector<rbx::vector2_t> pts;
-        pts.reserve(8);
+        const auto addHull = [&](const PartSample& s) {
+            if (!s.ok || s.prim == 0) return;
 
-        for (int i = 0; i < count; ++i) {
-            const PartSample& s = frame.s[list[i]];
-            if (!s.ok || s.prim == 0) continue;
+            RBX::Vec3 size = s.size;
+            if (size.X <= 0.0f || size.Y <= 0.0f || size.Z <= 0.0f)
+                size = memory->read<RBX::Vec3>(s.prim + Offsets::Primitive::Size);
 
-            const RBX::Vec3 size = memory->read<RBX::Vec3>(s.prim + Offsets::Primitive::Size);
-            if (!std::isfinite(size.X) || !std::isfinite(size.Y) || !std::isfinite(size.Z)) continue;
+            if (!std::isfinite(size.X) || !std::isfinite(size.Y) || !std::isfinite(size.Z)) return;
 
             const float hx = (std::max)(size.X, 0.1f) * 0.5f;
             const float hy = (std::max)(size.Y, 0.1f) * 0.5f;
             const float hz = (std::max)(size.Z, 0.1f) * 0.5f;
 
-            pts.clear();
-            bool ok = true;
+            std::vector<rbx::vector2_t> pts;
+            pts.reserve(8);
 
             for (int c = 0; c < 8; ++c) {
                 const float sx = (c & 1) ? hx : -hx;
@@ -370,21 +430,57 @@ namespace Visuals {
                 };
 
                 RBX::Vec2 screen{};
-                if (!W2S::WorldToScreen(corner, viewMatrix, dimensions, screen)) { ok = false; break; }
+                if (!W2S::WorldToScreen(corner, viewMatrix, dimensions, screen)) continue;
 
                 pts.push_back({ screen.X, screen.Y });
             }
 
-            if (!ok || pts.size() < 3) continue;
+            if (pts.size() < 3) return;
 
             const auto hull = rbx::convex_hull(pts);
-            if (hull.size() < 3) continue;
+            if (hull.size() < 3) return;
 
             std::vector<ImVec2> poly;
             poly.reserve(hull.size());
             for (const auto& p : hull) poly.push_back(ImVec2(p.x, p.y));
 
-            drawList->AddConvexPolyFilled(poly.data(), static_cast<int>(poly.size()), fill);
+            g_chamsList->AddConvexPolyFilled(poly.data(), static_cast<int>(poly.size()), kChamsFill);
+            g_chamPolys.push_back(std::move(poly));
+            };
+
+        for (int i = 0; i < count; ++i) addHull(frame.s[list[i]]);
+        for (const auto& s : frame.extra) addHull(s);
+    }
+
+    // outline over the composited result. only the edges not buried inside another
+    // part, so the rim traces the outer boundary and nothing else
+    inline void DrawChamsOutline(ImDrawList* drawList)
+    {
+        for (size_t i = 0; i < g_chamPolys.size(); ++i) {
+            const auto& poly = g_chamPolys[i];
+            const size_t n = poly.size();
+
+            for (size_t e = 0; e < n; ++e) {
+                const ImVec2 a = poly[e];
+                const ImVec2 b = poly[(e + 1) % n];
+
+                for (int s = 0; s < 3; ++s) {
+                    const float t0 = static_cast<float>(s) / 3.0f;
+                    const float t1 = static_cast<float>(s + 1) / 3.0f;
+
+                    const ImVec2 p0(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0);
+                    const ImVec2 p1(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1);
+                    const ImVec2 mid((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
+
+                    bool covered = false;
+                    for (size_t k = 0; k < g_chamPolys.size() && !covered; ++k) {
+                        if (k == i) continue;
+                        if (PointInPoly(mid, g_chamPolys[k])) covered = true;
+                    }
+
+                    if (!covered) drawList->AddLine(p0, p1, kChamsEdge, 1.3f);
+                }
+            }
         }
     }
 
@@ -472,8 +568,103 @@ namespace Visuals {
         return dimensions.X > 2.0f && dimensions.Y > 2.0f;
     }
 
+    inline void ProbeMeshOnce()
+    {
+        static bool lastDown = false;
+        const bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        if (!down || lastDown) { lastDown = down; return; }
+        lastDown = down;
+
+        printf("\n==== mesh probe ====\n");
+
+        auto svc = Globals::dataModel.FindChildByClass("MeshContentProvider");
+        printf("service %llx\n", (unsigned long long)svc.Addr);
+
+        if (svc.Addr) {
+            const uintptr_t holder = memory->read<uintptr_t>(svc.Addr + Offsets::MeshContentProvider::LRUHolder);
+            printf("holder %llx\n", (unsigned long long)holder);
+
+            if (holder) {
+                const uintptr_t cache = memory->read<uintptr_t>(holder + Offsets::LRUHolder::MemEnforcedLRUCache);
+                printf("cache %llx\n", (unsigned long long)cache);
+
+                if (cache) {
+                    uintptr_t head = memory->read<uintptr_t>(cache + Offsets::MemEnforcedLRUCache::Head);
+                    printf("head %llx\n", (unsigned long long)head);
+
+                    for (int i = 0; i < 6 && head; ++i) {
+                        const uintptr_t item = memory->read<uintptr_t>(head + Offsets::LRUNode::CachedItem);
+                        const uint64_t asset = memory->read<uint64_t>(head + Offsets::LRUNode::AssetID);
+                        printf("  node asset %llx item %llx\n", (unsigned long long)asset, (unsigned long long)item);
+
+                        if (item) {
+                            const uintptr_t fmd = memory->read<uintptr_t>(item + Offsets::CachedItem::FileMeshData);
+                            printf("    fmd %llx\n", (unsigned long long)fmd);
+
+                            if (memory_t::is_valid(fmd)) {
+                                const uintptr_t vs = memory->read<uintptr_t>(fmd + Offsets::FileMeshData::Vertices);
+                                const uintptr_t ve = memory->read<uintptr_t>(fmd + Offsets::FileMeshData::VerticesEnd);
+                                printf("    verts %llx..%llx\n", (unsigned long long)vs, (unsigned long long)ve);
+                            }
+                        }
+
+                        head = memory->read<uintptr_t>(head + Offsets::LRUNode::Next);
+                    }
+                }
+            }
+        }
+
+        auto ch = Globals::localPlayer.GetModelRef();
+        if (ch.Addr == 0) { printf("no character\n"); return; }
+
+        for (auto& part : ch.GetChildList()) {
+            const uintptr_t prim = part.GetPrimitivePtr();
+            if (prim == 0) continue;
+
+            printf("\npart '%s' prim %llx\n", part.GetName().c_str(), (unsigned long long)prim);
+
+            const uintptr_t raw = memory->read<uintptr_t>(part.Addr + Offsets::MeshPart::MeshId);
+            printf("  content raw %llx\n", (unsigned long long)raw);
+            if (memory_t::is_valid(raw)) printf("  content deref '%s'\n", memory->read_string(raw).c_str());
+            printf("  content direct '%s'\n", memory->read_string(part.Addr + Offsets::MeshPart::MeshId).c_str());
+
+            for (uintptr_t off = 0; off < 0x400; off += 8) {
+                const uintptr_t p = memory->read<uintptr_t>(prim + off);
+                if (!memory_t::is_valid(p)) continue;
+
+                const uintptr_t vs = memory->read<uintptr_t>(p + Offsets::FileMeshData::Vertices);
+                const uintptr_t ve = memory->read<uintptr_t>(p + Offsets::FileMeshData::VerticesEnd);
+                if (!memory_t::is_valid(vs) || !memory_t::is_valid(ve) || ve <= vs) continue;
+
+                const uintptr_t vb = ve - vs;
+                if (vb % 12 != 0 || vb < 36 || vb > 400000) continue;
+
+                const uintptr_t fs = memory->read<uintptr_t>(p + Offsets::FileMeshData::Faces);
+                const uintptr_t fe = memory->read<uintptr_t>(p + Offsets::FileMeshData::FacesEnd);
+                if (!memory_t::is_valid(fs) || !memory_t::is_valid(fe) || fe <= fs) continue;
+
+                const uintptr_t fb = fe - fs;
+                if (fb % 12 != 0 || fb > 800000) continue;
+
+                printf("  HIT prim+0x%llx -> %llx  verts %llu  faces %llu\n",
+                    (unsigned long long)off, (unsigned long long)p,
+                    (unsigned long long)(vb / 12), (unsigned long long)(fb / 12));
+
+                const RBX::Vec3 v0 = memory->read<RBX::Vec3>(vs);
+                printf("    v0 %.3f %.3f %.3f\n", v0.X, v0.Y, v0.Z);
+
+                const uint32_t i0 = memory->read<uint32_t>(fs);
+                printf("    i0 %u\n", i0);
+            }
+
+            break;
+        }
+    }
+
     inline void RenderESP(ImDrawList* drawList, const RBX::Mat4& viewMatrix)
     {
+        ProbeMeshOnce();
+
         if (variables::Aimbot::showFOV) {
             POINT cp{};
             GetCursorPos(&cp);
@@ -551,10 +742,63 @@ namespace Visuals {
         }
 
         const float leadSec = std::clamp(espLeadMs, 0.0f, 80.0f) * 0.001f;
-
-        // velocity is stored per frame, the lead is in seconds
         const float leadFrames = leadSec * static_cast<float>(RefreshHz());
 
+        const auto leadOffsetFor = [&](uintptr_t characterAddr) {
+            RBX::Vec3 off{};
+            if (leadSec <= 0.0f) return off;
+
+            const RBX::Vec3& wv = g_worldVel[characterAddr];
+            off = { wv.X * leadFrames, wv.Y * leadFrames, wv.Z * leadFrames };
+
+            const float olen = std::sqrt(off.X * off.X + off.Y * off.Y + off.Z * off.Z);
+            if (olen > kMaxLeadStuds) {
+                const float s = kMaxLeadStuds / olen;
+                off.X *= s;
+                off.Y *= s;
+                off.Z *= s;
+            }
+
+            return off;
+            };
+
+        // pass one: sample and fill the chams target, which has to be composited
+        // before anything else is drawn so it sits underneath
+        if (variables::ESP::chams) {
+            PrepareChams();
+
+            for (auto& plr : PlayerCache::players) {
+                if (!plr.isValid) continue;
+                if (localCharacter.Addr != 0 && plr.characterAddr == localCharacter.Addr) continue;
+
+                PartFrame& pf = SampleParts(RBX::RbxInstance(plr.characterAddr));
+                const RBX::Vec3 off = leadOffsetFor(plr.characterAddr);
+
+                g_seen[plr.characterAddr] = g_frame;
+                DrawChams(pf, viewMatrix, dimensions, off);
+            }
+
+            const int tw = static_cast<int>(screenSize.x);
+            const int th = static_cast<int>(screenSize.y);
+
+            if (tw > 0 && th > 0) {
+                if (Chams::Pass(g_chamsList, tw, th) && Chams::srv) {
+                    drawList->AddImage(reinterpret_cast<ImTextureID>(Chams::srv),
+                        ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(tw), static_cast<float>(th)),
+                        ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                        IM_COL32(255, 255, 255, kChamsTintAlpha));
+                }
+                else {
+                    for (auto& poly : g_chamPolys)
+                        drawList->AddConvexPolyFilled(poly.data(), static_cast<int>(poly.size()),
+                            IM_COL32(150, 130, 235, kChamsTintAlpha));
+                }
+
+                DrawChamsOutline(drawList);
+            }
+        }
+
+        // pass two: everything else
         for (auto& plr : PlayerCache::players) {
             if (!plr.isValid) continue;
             if (localCharacter.Addr != 0 && plr.characterAddr == localCharacter.Addr) continue;
@@ -570,20 +814,7 @@ namespace Visuals {
                 ? pf.s[P_HEAD].pos
                 : RBX::Vec3{ hrpPos.X, hrpPos.Y + 2.5f, hrpPos.Z };
 
-            RBX::Vec3 worldOffset{};
-            if (leadSec > 0.0f) {
-                const RBX::Vec3& wv = g_worldVel[plr.characterAddr];
-                worldOffset = { wv.X * leadFrames, wv.Y * leadFrames, wv.Z * leadFrames };
-
-                const float olen = std::sqrt(worldOffset.X * worldOffset.X
-                    + worldOffset.Y * worldOffset.Y + worldOffset.Z * worldOffset.Z);
-                if (olen > kMaxLeadStuds) {
-                    const float s = kMaxLeadStuds / olen;
-                    worldOffset.X *= s;
-                    worldOffset.Y *= s;
-                    worldOffset.Z *= s;
-                }
-            }
+            const RBX::Vec3 worldOffset = leadOffsetFor(plr.characterAddr);
 
             RBX::Vec2 headScreen{}, hrpScreen{};
             bool headVisible = W2S::WorldToScreen(headPos, viewMatrix, dimensions, headScreen);
@@ -591,8 +822,23 @@ namespace Visuals {
 
             if (!headVisible || !hrpVisible) continue;
 
-            const float headYOffset = 0.5f;
-            const float feetYOffset = isR6 ? 3.0f : 2.5f;
+            const float headYOffset = 0.85f;
+
+            float feetYOffset = isR6 ? 3.05f : 3.10f;
+            {
+                const int footIdx[2] = { P_L_FOOT, P_R_FOOT };
+                float sole = -FLT_MAX;
+
+                for (int fi : footIdx) {
+                    const PartSample& fs = pf.s[fi];
+                    if (!fs.ok) continue;
+
+                    const float y = fs.pos.Y - 0.45f;
+                    if (sole == -FLT_MAX || y < sole) sole = y;
+                }
+
+                if (sole > -FLT_MAX) feetYOffset = hrpPos.Y - sole;
+            }
 
             RBX::Vec3 topPos = {
                 headPos.X + worldOffset.X,
@@ -620,7 +866,7 @@ namespace Visuals {
             float height = bottomScreen.Y - topScreen.Y;
             if (!std::isfinite(height) || height <= 1.0f) continue;
 
-            float width = height * 0.70f;
+            float width = height * 0.78f;
 
             const float minX = topScreen.X - width / 2.0f;
             const float minY = topScreen.Y;
@@ -640,9 +886,6 @@ namespace Visuals {
             if (variables::ESP::skeleton) {
                 RenderSkeleton(drawList, pf, viewMatrix, dimensions, worldOffset);
             }
-
-            if (variables::ESP::chams)
-                DrawChams(drawList, pf, viewMatrix, dimensions, IM_COL32(130, 215, 255, 80), worldOffset);
 
             const ImU32 boxCol = IM_COL32(255, 255, 255, 255);
             const float boxThick = 1.0f;

@@ -31,6 +31,8 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "dcomp.lib")
 
+#include "chams_target.h"
+
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 namespace overlay_hit {
@@ -312,6 +314,10 @@ private:
             dxgiDevice1->Release();
         }
 
+        // the offscreen union pass needs the device to make its own targets
+        Chams::device = d3dDevice;
+        Chams::context = d3dContext;
+
         SetupSurfaces(hwnd, w, h);
     }
 
@@ -337,6 +343,11 @@ private:
     }
 
     void CleanupD3D11() {
+        Chams::Shutdown();
+        Chams::sceneTarget = nullptr;
+        Chams::context = nullptr;
+        Chams::device = nullptr;
+
         if (renderTarget) { renderTarget->Release(); renderTarget = nullptr; }
         if (compVisual) { compVisual->Release(); compVisual = nullptr; }
         if (compTarget) { compTarget->Release(); compTarget = nullptr; }
@@ -521,6 +532,9 @@ public:
                 }
             }
         }
+
+        // republished every frame so the chams pass never holds a dead view
+        Chams::sceneTarget = renderTarget;
 
         overlay_hit::menuOpen = variables::menuOpen && active;
 
@@ -1006,6 +1020,11 @@ public:
         ImGui_ImplDX11_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
+
+        Chams::Shutdown();
+        Chams::sceneTarget = nullptr;
+        Chams::context = nullptr;
+        Chams::device = nullptr;
 
         CleanupD3D11();
 

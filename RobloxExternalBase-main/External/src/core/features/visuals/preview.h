@@ -169,6 +169,25 @@ namespace Preview {
         return ImVec2(origin.x + size.x * nx, origin.y + size.y * ny);
     }
 
+    inline std::string SampleName() {
+        const auto n = Globals::localPlayer.GetName();
+        return n.empty() ? std::string("player") : n;
+    }
+
+    inline float SampleHealth() {
+        auto lc = Globals::localPlayer.GetModelRef();
+        if (lc.Addr == 0) return 1.0f;
+
+        auto hum = lc.FindChildByClass("Humanoid");
+        if (hum.Addr == 0) return 1.0f;
+
+        const float h = memory->read<float>(hum.Addr + Offsets::Humanoid::Health);
+        const float m = memory->read<float>(hum.Addr + Offsets::Humanoid::MaxHealth);
+        if (m <= 0.0f || !std::isfinite(h)) return 1.0f;
+
+        return std::clamp(h / m, 0.0f, 1.0f);
+    }
+
     inline void RenderPreview(ID3D11Device* device)
     {
         preview_hit::active = false;
@@ -222,7 +241,9 @@ namespace Preview {
         }
 
         if (variables::ESP::chams) {
-            const ImU32 fill = IM_COL32(130, 215, 255, 70);
+            const ImU32 fill = IM_COL32(140, 120, 230, 120);
+            const ImU32 edge = IM_COL32(240, 240, 255, 245);
+
             const float armW = side * 0.075f;
             const float legW = side * 0.085f;
 
@@ -244,6 +265,9 @@ namespace Preview {
 
             dl->AddCircleFilled(P(bodyOrigin, bodySize, 0.50f, 0.185f),
                 side * 0.052f, fill, 24);
+
+            dl->AddCircle(P(bodyOrigin, bodySize, 0.50f, 0.185f),
+                side * 0.052f, edge, 24, 1.2f);
         }
 
         if (variables::ESP::skeleton) {
@@ -270,13 +294,12 @@ namespace Preview {
             boneLine(0.58f, 0.76f, 0.61f, 0.955f);
         }
 
-        if (variables::ESP::boxes) {
-            const float boxH = side * 0.805f;
-            const float boxW = boxH * 0.55f;
-            const float cx = bodyOrigin.x + side * 0.5f;
-            const ImVec2 tl(cx - boxW * 0.5f, bodyOrigin.y + side * 0.155f);
-            const ImVec2 br(cx + boxW * 0.5f, bodyOrigin.y + side * 0.96f);
+        const float boxW = side * 0.86f;
+        const float cx = bodyOrigin.x + side * 0.5f;
+        const ImVec2 tl(cx - boxW * 0.5f, bodyOrigin.y + side * 0.110f);
+        const ImVec2 br(cx + boxW * 0.5f, bodyOrigin.y + side * 0.965f);
 
+        if (variables::ESP::boxes) {
             if (variables::ESP::boxStyle == 0) {
                 dl->AddRect(tl, br, IM_COL32(0, 0, 0, 255), 0.0f, 0, 3.0f);
                 dl->AddRect(tl, br, IM_COL32(255, 255, 255, 255), 0.0f, 0, 1.0f);
@@ -285,29 +308,21 @@ namespace Preview {
                 Visuals::DrawCorners(dl, tl, br, IM_COL32(255, 255, 255, 255), 1.0f, true);
             }
             else if (variables::ESP::boxStyle == 2) {
-                // the 3d card box has to cover the arm span, which the flat
-                // styles deliberately do not
-                const float h3 = side * 0.79f;
-                const float w3 = side * 0.86f;
-                const float cx3 = bodyOrigin.x + side * 0.5f;
-
-                const ImVec2 t3(cx3 - w3 * 0.5f, bodyOrigin.y + side * 0.145f);
-                const ImVec2 b3(cx3 + w3 * 0.5f, bodyOrigin.y + side * 0.935f);
-
+                // depth offset toward the top right, matching the in-game axis
                 const float dx = side * 0.030f;
                 const float dy = side * 0.030f;
 
-                const ImVec2 bt3(t3.x + dx, t3.y - dy);
-                const ImVec2 bb3(b3.x + dx, b3.y - dy);
+                const ImVec2 btl(tl.x + dx, tl.y - dy);
+                const ImVec2 bbr(br.x + dx, br.y - dy);
 
-                dl->AddRect(bt3, bb3, IM_COL32(0, 0, 0, 255), 0.0f, 0, 3.0f);
-                dl->AddRect(bt3, bb3, IM_COL32(255, 255, 255, 255), 0.0f, 0, 1.0f);
-                dl->AddRect(t3, b3, IM_COL32(0, 0, 0, 255), 0.0f, 0, 3.0f);
-                dl->AddRect(t3, b3, IM_COL32(255, 255, 255, 255), 0.0f, 0, 1.0f);
+                dl->AddRect(btl, bbr, IM_COL32(0, 0, 0, 255), 0.0f, 0, 3.0f);
+                dl->AddRect(btl, bbr, IM_COL32(255, 255, 255, 255), 0.0f, 0, 1.0f);
+                dl->AddRect(tl, br, IM_COL32(0, 0, 0, 255), 0.0f, 0, 3.0f);
+                dl->AddRect(tl, br, IM_COL32(255, 255, 255, 255), 0.0f, 0, 1.0f);
 
                 const ImVec2 link[4][2] = {
-                    { t3, bt3 },{ ImVec2(b3.x, t3.y), ImVec2(bb3.x, bt3.y) },
-                    { ImVec2(t3.x, b3.y), ImVec2(bt3.x, bb3.y) },{ b3, bb3 }
+                    { tl, btl },{ ImVec2(br.x, tl.y), ImVec2(bbr.x, btl.y) },
+                    { ImVec2(tl.x, br.y), ImVec2(btl.x, bbr.y) },{ br, bbr }
                 };
 
                 for (auto& l : link) {
@@ -315,6 +330,33 @@ namespace Preview {
                     dl->AddLine(l[0], l[1], IM_COL32(255, 255, 255, 255), 1.0f);
                 }
             }
+        }
+
+        if (variables::ESP::names) {
+            const std::string nm = SampleName();
+            const ImVec2 ts = ImGui::CalcTextSize(nm.c_str());
+            Visuals::DrawOutlinedText(dl,
+                ImVec2((tl.x + br.x) * 0.5f - ts.x * 0.5f, tl.y - ts.y - 2.0f),
+                nm, IM_COL32(255, 255, 255, 255));
+        }
+
+        if (variables::ESP::distance) {
+            const std::string dist = "0m";
+            const ImVec2 ts = ImGui::CalcTextSize(dist.c_str());
+            Visuals::DrawOutlinedText(dl,
+                ImVec2((tl.x + br.x) * 0.5f - ts.x * 0.5f, br.y + 2.0f),
+                dist, IM_COL32(255, 255, 255, 255));
+        }
+
+        if (variables::ESP::healthBar) {
+            const float hp = SampleHealth();
+
+            dl->AddRectFilled(ImVec2(tl.x - 9.0f, tl.y), ImVec2(tl.x - 2.0f, br.y),
+                IM_COL32(0, 0, 0, 200));
+
+            const float barH = (br.y - tl.y) * hp;
+            dl->AddRectFilled(ImVec2(tl.x - 8.0f, br.y - barH), ImVec2(tl.x - 3.0f, br.y),
+                IM_COL32(static_cast<int>(255 * (1.0f - hp)), static_cast<int>(255 * hp), 0, 255));
         }
 
         if (variables::ESP::headDot) {
