@@ -8,30 +8,31 @@
 #include <string_view>
 #include <algorithm>
 #include <cmath>
-#include <deque>
+#include <vector>
 #include <cstdint>
 #include <unordered_map>
 
 namespace Visuals {
-    // false = raw: pure lead, no easing, nothing added on top. true = eased.
-    inline constexpr bool kSmooth = false;
+    // no gui for this. one number, raise if it still trails, lower if it runs
+    // ahead of people and snaps back
+    inline constexpr float espLeadMs = 30.0f;
 
-    // forward projection applied to esp output, in milliseconds, to cover the
-    // gap between when data is read and when the frame is actually shown.
-    // converted to frames against the monitor refresh, so it behaves the same
-    // on any display.
-    inline float espLeadMs = 4.5f;
+    inline constexpr float kMaxLeadStuds = 12.0f;
+    inline constexpr float kWorldVelDead = 0.02f;
+    inline constexpr float kWorldVelMax = 4.0f;
+    inline constexpr float kWorldAlphaUp = 0.35f;
+    inline constexpr float kWorldAlphaDown = 0.50f;
 
-    inline std::unordered_map<uintptr_t, ImVec2> g_vel;
-    inline constexpr size_t kVelWindow = 3;
-    inline constexpr float  kVelAlphaUp = 0.80f;
-    inline constexpr float  kVelAlphaDown = 0.95f;
-    inline constexpr float  kVelDead = 0.15f;
-    inline constexpr float  kVelDeadRaw = 0.05f;
-    inline constexpr float  kVelMax = 90.0f;
-    inline constexpr float  kOffsetMax = 120.0f;
-    inline constexpr float  kOffsetDead = 0.5f;
-    inline constexpr int    kSmoothLag = 1;
+    struct RootSample
+    {
+        RBX::Vec3 pos{};
+        uint64_t frame = 0;
+    };
+
+    inline std::unordered_map<uintptr_t, RootSample> g_lastRoot;
+    inline std::unordered_map<uintptr_t, RBX::Vec3> g_worldVel;
+    inline std::unordered_map<uintptr_t, uint64_t> g_seen;
+    inline uint64_t g_frame = 0;
 
     inline int RefreshHz()
     {
@@ -45,19 +46,6 @@ namespace Visuals {
             }();
         return hz;
     }
-
-    struct BoxSample
-    {
-        ImVec2 topLeft{};
-        ImVec2 bottomRight{};
-        ImVec2 head{};
-        float  health = 0.0f;
-        bool   valid = false;
-    };
-
-    inline std::unordered_map<uintptr_t, std::deque<BoxSample>> g_rings;
-    inline std::unordered_map<uintptr_t, uint64_t> g_seen;
-    inline uint64_t g_frame = 0;
 
     // thanks to (@whowould) on github
     inline auto is_r6_body(std::string_view name) -> bool
@@ -91,12 +79,121 @@ namespace Visuals {
         drawList->AddLine(start, end, color, thickness);
     }
 
+    inline void DrawCorners(ImDrawList* drawList, const ImVec2& a, const ImVec2& b,
+        ImU32 color, float thickness, bool outline)
+    {
+        const float w = b.x - a.x;
+        const float h = b.y - a.y;
+        if (w <= 1.0f || h <= 1.0f) return;
+
+        const float len = (std::min)(w, h) * 0.28f;
+
+        const ImVec2 seg[8][2] = {
+            { ImVec2(a.x, a.y),       ImVec2(a.x + len, a.y) },
+            { ImVec2(a.x, a.y),       ImVec2(a.x, a.y + len) },
+            { ImVec2(b.x - len, a.y), ImVec2(b.x, a.y) },
+            { ImVec2(b.x, a.y),       ImVec2(b.x, a.y + len) },
+            { ImVec2(a.x, b.y - len), ImVec2(a.x, b.y) },
+            { ImVec2(a.x, b.y),       ImVec2(a.x + len, b.y) },
+            { ImVec2(b.x - len, b.y), ImVec2(b.x, b.y) },
+            { ImVec2(b.x, b.y - len), ImVec2(b.x, b.y) }
+        };
+
+        for (auto& s : seg) DrawLine(drawList, s[0], s[1], color, thickness, outline);
+    }
+
+    inline void DrawFovCircle(ImDrawList* drawList, const ImVec2& centre, float radius)
+    {
+        if (radius <= 0.0f) return;
+        drawList->AddCircle(centre, radius, IM_COL32(0, 0, 0, 200), 0, 3.0f);
+        drawList->AddCircle(centre, radius, IM_COL32(255, 255, 255, 190), 0, 1.5f);
+    }
+
+    // part silhouettes only. corners come from each part's own cframe so the fill
+    // follows the part rather than its world axis box, and no edge is stroked so
+    // it reads as a body overlay instead of a stack of rectangles
+    inline void DrawChams(ImDrawList* drawList, RBX::RbxInstance character, bool isR6,
+        const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
+        ImU32 fill, ImU32 edge, const RBX::Vec3& worldOffset = RBX::Vec3{})
+    {
+        (void)edge;
+
+        static const char* r6parts[] = {
+            "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg"
+        };
+        static const char* r15parts[] = {
+            "Head", "UpperTorso", "LowerTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand",
+            "RightUpperArm", "RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg",
+            "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"
+        };
+
+        const char** list = isR6 ? r6parts : r15parts;
+        const int count = isR6 ? 6 : 15;
+
+        for (int i = 0; i < count; ++i) {
+            auto part = character.FindChild(list[i]);
+            if (part.Addr == 0) continue;
+
+            const auto prim = part.GetPrimitivePtr();
+            if (prim == 0) continue;
+
+            const RBX::CFrame cf = part.GetCFrame();
+            const RBX::Vec3 pos = cf.GetPosition();
+            const RBX::Vec3 right = cf.GetRightVector();
+            const RBX::Vec3 up = cf.GetUpVector();
+            const RBX::Vec3 look = cf.GetLookVector();
+            const RBX::Vec3 size = memory->read<RBX::Vec3>(prim + Offsets::Primitive::Size);
+
+            if (!std::isfinite(pos.X) || !std::isfinite(pos.Y) || !std::isfinite(pos.Z)) continue;
+            if (!std::isfinite(size.X) || !std::isfinite(size.Y) || !std::isfinite(size.Z)) continue;
+
+            const float hx = (std::max)(size.X, 0.1f) * 0.5f;
+            const float hy = (std::max)(size.Y, 0.1f) * 0.5f;
+            const float hz = (std::max)(size.Z, 0.1f) * 0.5f;
+
+            std::vector<rbx::vector2_t> pts;
+            pts.reserve(8);
+
+            bool ok = true;
+            for (int c = 0; c < 8; ++c) {
+                const float sx = (c & 1) ? hx : -hx;
+                const float sy = (c & 2) ? hy : -hy;
+                const float sz = (c & 4) ? hz : -hz;
+
+                const RBX::Vec3 corner = {
+                    pos.X + right.X * sx + up.X * sy + look.X * sz + worldOffset.X,
+                    pos.Y + right.Y * sx + up.Y * sy + look.Y * sz + worldOffset.Y,
+                    pos.Z + right.Z * sx + up.Z * sy + look.Z * sz + worldOffset.Z
+                };
+
+                RBX::Vec2 screen{};
+                if (!W2S::WorldToScreen(corner, viewMatrix, dimensions, screen)) { ok = false; break; }
+
+                pts.push_back({ screen.X, screen.Y });
+            }
+
+            if (!ok || pts.size() < 3) continue;
+
+            const auto hull = rbx::convex_hull(pts);
+            if (hull.size() < 3) continue;
+
+            std::vector<ImVec2> poly;
+            poly.reserve(hull.size());
+            for (const auto& p : hull) poly.push_back(ImVec2(p.x, p.y));
+
+            drawList->AddConvexPolyFilled(poly.data(), static_cast<int>(poly.size()), fill);
+        }
+    }
+
     inline void DrawSkeletonBone(ImDrawList* drawList, const RBX::Vec3& pos1, const RBX::Vec3& pos2,
         const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
-        ImU32 color, float thickness, bool outline) {
+        ImU32 color, float thickness, bool outline, const RBX::Vec3& worldOffset = RBX::Vec3{}) {
+        const RBX::Vec3 a = { pos1.X + worldOffset.X, pos1.Y + worldOffset.Y, pos1.Z + worldOffset.Z };
+        const RBX::Vec3 b = { pos2.X + worldOffset.X, pos2.Y + worldOffset.Y, pos2.Z + worldOffset.Z };
+
         RBX::Vec2 screenPos1{}, screenPos2{};
-        bool visible1 = W2S::WorldToScreen(pos1, viewMatrix, dimensions, screenPos1);
-        bool visible2 = W2S::WorldToScreen(pos2, viewMatrix, dimensions, screenPos2);
+        bool visible1 = W2S::WorldToScreen(a, viewMatrix, dimensions, screenPos1);
+        bool visible2 = W2S::WorldToScreen(b, viewMatrix, dimensions, screenPos2);
 
         if (visible1 && visible2) {
             ImVec2 start(screenPos1.X, screenPos1.Y);
@@ -108,7 +205,7 @@ namespace Visuals {
     inline void DrawSkeletonConnection(ImDrawList* drawList, RBX::RbxInstance character,
         std::string_view fromName, std::string_view toName, bool isR6,
         const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
-        ImU32 color, float thickness, bool outline) {
+        ImU32 color, float thickness, bool outline, const RBX::Vec3& worldOffset = RBX::Vec3{}) {
         const auto isBodyPart = [isR6](std::string_view name) {
             return isR6 ? is_r6_body(name) : is_r15_body(name);
             };
@@ -124,43 +221,44 @@ namespace Visuals {
         if (!std::isfinite(fromPos.X) || !std::isfinite(fromPos.Y) || !std::isfinite(fromPos.Z)
             || !std::isfinite(toPos.X) || !std::isfinite(toPos.Y) || !std::isfinite(toPos.Z)) return;
 
-        DrawSkeletonBone(drawList, fromPos, toPos, viewMatrix, dimensions, color, thickness, outline);
+        DrawSkeletonBone(drawList, fromPos, toPos, viewMatrix, dimensions, color, thickness, outline, worldOffset);
     }
 
     inline void RenderSkeleton(ImDrawList* drawList, RBX::RbxInstance character,
-        const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions, bool isR6) {
+        const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions, bool isR6,
+        const RBX::Vec3& worldOffset = RBX::Vec3{}) {
         const ImU32 boneColor = IM_COL32(255, 255, 255, 255);
         const float thickness = variables::ESP::skeletonThickness;
         const bool outline = variables::ESP::skeletonOutline;
 
         if (isR6) {
-            DrawSkeletonConnection(drawList, character, "Head", "Torso", true, viewMatrix, dimensions, boneColor, thickness, outline);
-            DrawSkeletonConnection(drawList, character, "Torso", "Left Arm", true, viewMatrix, dimensions, boneColor, thickness, outline);
-            DrawSkeletonConnection(drawList, character, "Torso", "Right Arm", true, viewMatrix, dimensions, boneColor, thickness, outline);
-            DrawSkeletonConnection(drawList, character, "Torso", "Left Leg", true, viewMatrix, dimensions, boneColor, thickness, outline);
-            DrawSkeletonConnection(drawList, character, "Torso", "Right Leg", true, viewMatrix, dimensions, boneColor, thickness, outline);
+            DrawSkeletonConnection(drawList, character, "Head", "Torso", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+            DrawSkeletonConnection(drawList, character, "Torso", "Left Arm", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+            DrawSkeletonConnection(drawList, character, "Torso", "Right Arm", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+            DrawSkeletonConnection(drawList, character, "Torso", "Left Leg", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+            DrawSkeletonConnection(drawList, character, "Torso", "Right Leg", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
             return;
         }
 
-        DrawSkeletonConnection(drawList, character, "Head", "UpperTorso", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "UpperTorso", "LowerTorso", false, viewMatrix, dimensions, boneColor, thickness, outline);
+        DrawSkeletonConnection(drawList, character, "Head", "UpperTorso", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "UpperTorso", "LowerTorso", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
 
-        DrawSkeletonConnection(drawList, character, "UpperTorso", "LeftUpperArm", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "LeftUpperArm", "LeftLowerArm", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "LeftLowerArm", "LeftHand", false, viewMatrix, dimensions, boneColor, thickness, outline);
+        DrawSkeletonConnection(drawList, character, "UpperTorso", "LeftUpperArm", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "LeftUpperArm", "LeftLowerArm", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "LeftLowerArm", "LeftHand", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
 
-        DrawSkeletonConnection(drawList, character, "UpperTorso", "RightUpperArm", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "RightUpperArm", "RightLowerArm", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "RightLowerArm", "RightHand", false, viewMatrix, dimensions, boneColor, thickness, outline);
+        DrawSkeletonConnection(drawList, character, "UpperTorso", "RightUpperArm", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "RightUpperArm", "RightLowerArm", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "RightLowerArm", "RightHand", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
 
         const auto legAnchor = character.FindChild("LowerTorso").Addr != 0 ? "LowerTorso" : "UpperTorso";
-        DrawSkeletonConnection(drawList, character, legAnchor, "LeftUpperLeg", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "LeftUpperLeg", "LeftLowerLeg", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "LeftLowerLeg", "LeftFoot", false, viewMatrix, dimensions, boneColor, thickness, outline);
+        DrawSkeletonConnection(drawList, character, legAnchor, "LeftUpperLeg", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "LeftUpperLeg", "LeftLowerLeg", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "LeftLowerLeg", "LeftFoot", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
 
-        DrawSkeletonConnection(drawList, character, legAnchor, "RightUpperLeg", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "RightUpperLeg", "RightLowerLeg", false, viewMatrix, dimensions, boneColor, thickness, outline);
-        DrawSkeletonConnection(drawList, character, "RightLowerLeg", "RightFoot", false, viewMatrix, dimensions, boneColor, thickness, outline);
+        DrawSkeletonConnection(drawList, character, legAnchor, "RightUpperLeg", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "RightUpperLeg", "RightLowerLeg", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        DrawSkeletonConnection(drawList, character, "RightLowerLeg", "RightFoot", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
     }
 
     inline bool GetViewportSize(RBX::Vec2& dimensions) {
@@ -187,6 +285,15 @@ namespace Visuals {
 
     inline void RenderESP(ImDrawList* drawList, const RBX::Mat4& viewMatrix)
     {
+        if (variables::Aimbot::showFOV) {
+            POINT cp{};
+            GetCursorPos(&cp);
+            HWND fg = GetForegroundWindow();
+            if (fg) ScreenToClient(fg, &cp);
+            const float fovR = (std::max)(variables::Aimbot::fovRadius, 1.0f);
+            DrawFovCircle(drawList, ImVec2(static_cast<float>(cp.x), static_cast<float>(cp.y)), fovR);
+        }
+
         if (!variables::ESP::enabled) return;
 
         RBX::Vec2 dimensions{};
@@ -197,8 +304,8 @@ namespace Visuals {
         if (g_frame % 240 == 0) {
             for (auto it = g_seen.begin(); it != g_seen.end();) {
                 if (g_frame - it->second > 240) {
-                    g_rings.erase(it->first);
-                    g_vel.erase(it->first);
+                    g_lastRoot.erase(it->first);
+                    g_worldVel.erase(it->first);
                     it = g_seen.erase(it);
                 }
                 else ++it;
@@ -208,13 +315,54 @@ namespace Visuals {
         const RBX::RbxInstance localCharacter = Globals::localPlayer.GetModelRef();
         const ImVec2 screenSize = ImGui::GetIO().DisplaySize;
 
-        const float frameMs = 1000.0f / float(RefreshHz());
+        for (auto& plr : PlayerCache::players) {
+            if (!plr.isValid) continue;
+            if (localCharacter.Addr != 0 && plr.characterAddr == localCharacter.Addr) continue;
 
-        // fractional, so the slider is continuous instead of snapping to whole
-        // frames. the ring only needs whole frames of history.
-        const float leadFrames = std::clamp(espLeadMs / frameMs, 0.0f, 16.0f);
-        const float effLead = leadFrames + (kSmooth ? static_cast<float>(kSmoothLag) : 0.0f);
-        const size_t keep = size_t(std::ceil(effLead)) + kVelWindow + 2;
+            RootSample& prev = g_lastRoot[plr.characterAddr];
+            const RBX::Vec3 cur = plr.position;
+
+            RBX::Vec3 rawVel{};
+            const bool consecutive = (prev.frame != 0 && prev.frame + 1 == g_frame);
+            if (consecutive) {
+                rawVel = { cur.X - prev.pos.X, cur.Y - prev.pos.Y, cur.Z - prev.pos.Z };
+            }
+
+            prev.pos = cur;
+            prev.frame = g_frame;
+
+            RBX::Vec3& wv = g_worldVel[plr.characterAddr];
+
+            const float rawLen = std::sqrt(rawVel.X * rawVel.X + rawVel.Y * rawVel.Y + rawVel.Z * rawVel.Z);
+            const float curLen = std::sqrt(wv.X * wv.X + wv.Y * wv.Y + wv.Z * wv.Z);
+
+            if (!consecutive || rawLen < kWorldVelDead) {
+                wv = { 0.0f, 0.0f, 0.0f };
+            }
+            else if (!std::isfinite(wv.X) || !std::isfinite(wv.Y) || !std::isfinite(wv.Z)
+                || curLen < kWorldVelDead) {
+                wv = rawVel;
+            }
+            else {
+                const float a = (rawLen < curLen) ? kWorldAlphaDown : kWorldAlphaUp;
+                wv.X += (rawVel.X - wv.X) * a;
+                wv.Y += (rawVel.Y - wv.Y) * a;
+                wv.Z += (rawVel.Z - wv.Z) * a;
+            }
+
+            const float len = std::sqrt(wv.X * wv.X + wv.Y * wv.Y + wv.Z * wv.Z);
+            if (len > kWorldVelMax) {
+                const float s = kWorldVelMax / len;
+                wv.X *= s;
+                wv.Y *= s;
+                wv.Z *= s;
+            }
+        }
+
+        const float leadSec = std::clamp(espLeadMs, 0.0f, 80.0f) * 0.001f;
+
+        // velocity is stored per frame, the lead is in seconds
+        const float leadFrames = leadSec * static_cast<float>(RefreshHz());
 
         for (auto& plr : PlayerCache::players) {
             if (!plr.isValid) continue;
@@ -241,25 +389,50 @@ namespace Visuals {
                     headPos = liveHeadPos;
             }
 
+            RBX::Vec3 worldOffset{};
+            if (leadSec > 0.0f) {
+                const RBX::Vec3& wv = g_worldVel[plr.characterAddr];
+                worldOffset = { wv.X * leadFrames, wv.Y * leadFrames, wv.Z * leadFrames };
+
+                const float len = std::sqrt(worldOffset.X * worldOffset.X
+                    + worldOffset.Y * worldOffset.Y + worldOffset.Z * worldOffset.Z);
+                if (len > kMaxLeadStuds) {
+                    const float s = kMaxLeadStuds / len;
+                    worldOffset.X *= s;
+                    worldOffset.Y *= s;
+                    worldOffset.Z *= s;
+                }
+            }
+
             RBX::Vec2 headScreen{}, hrpScreen{};
             bool headVisible = W2S::WorldToScreen(headPos, viewMatrix, dimensions, headScreen);
             bool hrpVisible = W2S::WorldToScreen(hrpPos, viewMatrix, dimensions, hrpScreen);
 
             if (!headVisible || !hrpVisible) continue;
 
-            if (variables::ESP::skeleton) {
-                RenderSkeleton(drawList, character, viewMatrix, dimensions, isR6);
-            }
-
             const float headYOffset = 0.5f;
             const float feetYOffset = isR6 ? 3.0f : 2.5f;
 
-            RBX::Vec3 topPos = { headPos.X, headPos.Y + headYOffset, headPos.Z };
-            RBX::Vec3 bottomPos = { hrpPos.X, hrpPos.Y - feetYOffset, hrpPos.Z };
+            RBX::Vec3 topPos = {
+                headPos.X + worldOffset.X,
+                headPos.Y + headYOffset + worldOffset.Y,
+                headPos.Z + worldOffset.Z
+            };
+            RBX::Vec3 bottomPos = {
+                hrpPos.X + worldOffset.X,
+                hrpPos.Y - feetYOffset + worldOffset.Y,
+                hrpPos.Z + worldOffset.Z
+            };
+            RBX::Vec3 headDotPos = {
+                headPos.X + worldOffset.X,
+                headPos.Y + worldOffset.Y,
+                headPos.Z + worldOffset.Z
+            };
 
-            RBX::Vec2 topScreen{}, bottomScreen{};
+            RBX::Vec2 topScreen{}, bottomScreen{}, headDotScreen{};
             bool topVisible = W2S::WorldToScreen(topPos, viewMatrix, dimensions, topScreen);
             bool bottomVisible = W2S::WorldToScreen(bottomPos, viewMatrix, dimensions, bottomScreen);
+            bool headDotVisible = W2S::WorldToScreen(headDotPos, viewMatrix, dimensions, headDotScreen);
 
             if (!topVisible || !bottomVisible) continue;
 
@@ -269,10 +442,10 @@ namespace Visuals {
             float width = height * 0.55f;
             if (width > height) width = height;
 
-            float minX = topScreen.X - width / 2.0f;
-            float minY = topScreen.Y;
-            float maxX = topScreen.X + width / 2.0f;
-            float maxY = bottomScreen.Y;
+            const float minX = topScreen.X - width / 2.0f;
+            const float minY = topScreen.Y;
+            const float maxX = topScreen.X + width / 2.0f;
+            const float maxY = bottomScreen.Y;
 
             if (minX < -500 || minY < -500 || maxX > screenSize.x + 500 || maxY > screenSize.y + 500) continue;
 
@@ -282,155 +455,76 @@ namespace Visuals {
                 hp = std::clamp(hp, 0.0f, 1.0f);
             }
 
-            BoxSample fresh{};
-            fresh.topLeft = ImVec2(minX, minY);
-            fresh.bottomRight = ImVec2(maxX, maxY);
-            fresh.head = ImVec2(headScreen.X, headScreen.Y);
-            fresh.health = hp;
-            fresh.valid = true;
-
-            auto& ring = g_rings[plr.characterAddr];
-            ring.push_back(fresh);
-            while (ring.size() > keep) ring.pop_front();
             g_seen[plr.characterAddr] = g_frame;
 
-            // project the newest sample forward along its own motion, using a
-            // short averaged and eased delta instead of the last one alone
-            const size_t n = ring.size();
-            const BoxSample& newest = ring.back();
-            BoxSample box = newest;
-
-            ImVec2 rawVel(0.0f, 0.0f);
-            if (n > 1) {
-                const size_t back = (n - 1 < kVelWindow) ? n - 1 : kVelWindow;
-                const BoxSample& older = ring[n - 1 - back];
-                const float inv = 1.0f / static_cast<float>(back);
-                rawVel.x = (newest.topLeft.x - older.topLeft.x) * inv;
-                rawVel.y = (newest.topLeft.y - older.topLeft.y) * inv;
+            if (variables::ESP::skeleton) {
+                RenderSkeleton(drawList, character, viewMatrix, dimensions, isR6, worldOffset);
             }
 
-            // snap on first sighting and on any direction change, so a strafe
-            // reversal or a camera turn does not ease through zero
-            ImVec2& vel = g_vel[plr.characterAddr];
-            const float dot = vel.x * rawVel.x + vel.y * rawVel.y;
-            const float rawSpeed = std::sqrt(rawVel.x * rawVel.x + rawVel.y * rawVel.y);
-            float speed = std::sqrt(vel.x * vel.x + vel.y * vel.y);
+            if (variables::ESP::chams)
+                DrawChams(drawList, character, isR6, viewMatrix, dimensions,
+                    IM_COL32(130, 215, 255, 80), IM_COL32(130, 215, 255, 190),
+                    worldOffset);
 
-            if (!kSmooth) {
-                vel = rawVel;
-            }
-            else if (n <= 2 || !std::isfinite(vel.x) || !std::isfinite(vel.y) || dot <= 0.0f) {
-                vel = rawVel;
-            }
-            else {
-                // slowing down is eased harder than speeding up, so the box
-                // does not hang out ahead of a player who has already stopped
-                const float a = (rawSpeed < speed) ? kVelAlphaDown : kVelAlphaUp;
-                vel.x += (rawVel.x - vel.x) * a;
-                vel.y += (rawVel.y - vel.y) * a;
-            }
-
-            speed = std::sqrt(vel.x * vel.x + vel.y * vel.y);
-            if (!std::isfinite(speed)) {
-                vel = ImVec2(0.0f, 0.0f);
-            }
-            else if (speed > kVelMax) {
-                const float s = kVelMax / speed;
-                vel.x *= s;
-                vel.y *= s;
-            }
-            else if (speed < (kSmooth ? kVelDead : kVelDeadRaw)) {
-                vel.x = 0.0f;
-                vel.y = 0.0f;
-            }
-
-            if (effLead > 0.0f) {
-                float offX = vel.x * effLead;
-                float offY = vel.y * effLead;
-
-                const float offLen = std::sqrt(offX * offX + offY * offY);
-                if (kSmooth && offLen < kOffsetDead) {
-                    offX = 0.0f;
-                    offY = 0.0f;
-                }
-                else if (offLen > kOffsetMax) {
-                    const float s = kOffsetMax / offLen;
-                    offX *= s;
-                    offY *= s;
-                }
-
-                // identical offset on both corners, so the box cannot breathe
-                box.topLeft.x += offX;
-                box.topLeft.y += offY;
-                box.bottomRight.x += offX;
-                box.bottomRight.y += offY;
-                box.head.x += offX;
-                box.head.y += offY;
-            }
-
-            if (!box.valid) continue;
-
-            const float dMinX = box.topLeft.x;
-            const float dMinY = box.topLeft.y;
-            const float dMaxX = box.bottomRight.x;
-            const float dMaxY = box.bottomRight.y;
+            const ImU32 boxCol = IM_COL32(255, 255, 255, 255);
+            const float boxThick = 1.0f;
+            const int boxStyle = variables::ESP::boxStyle;
 
             if (variables::ESP::boxes) {
-                drawList->AddRect(
-                    ImVec2(dMinX, dMinY),
-                    ImVec2(dMaxX, dMaxY),
-                    IM_COL32(0, 0, 0, 255),
-                    0.0f, 0, 3.0f
-                );
-
-                drawList->AddRect(
-                    ImVec2(dMinX, dMinY),
-                    ImVec2(dMaxX, dMaxY),
-                    IM_COL32(255, 255, 255, 255),
-                    0.0f, 0, 1.0f
-                );
-
-                drawList->AddRect(
-                    ImVec2(dMinX + 1, dMinY + 1),
-                    ImVec2(dMaxX - 1, dMaxY - 1),
-                    IM_COL32(0, 0, 0, 255),
-                    0.0f, 0, 1.0f
-                );
+                if (boxStyle == 0 || boxStyle == 2) {
+                    drawList->AddRect(ImVec2(minX, minY), ImVec2(maxX, maxY),
+                        IM_COL32(0, 0, 0, 255), 0.0f, 0, boxThick + 2.0f);
+                    drawList->AddRect(ImVec2(minX, minY), ImVec2(maxX, maxY),
+                        boxCol, 0.0f, 0, boxThick);
+                }
+                if (boxStyle == 1 || boxStyle == 2) {
+                    DrawCorners(drawList, ImVec2(minX, minY), ImVec2(maxX, maxY),
+                        boxCol, boxThick, true);
+                }
             }
 
-            if (variables::ESP::healthBar && box.health > 0.0f) {
+            const ImVec2 headPoint = headDotVisible
+                ? ImVec2(headDotScreen.X, headDotScreen.Y)
+                : ImVec2(headScreen.X, headScreen.Y);
+
+            if (variables::ESP::headDot) {
+                drawList->AddCircleFilled(headPoint, 3.0f, IM_COL32(0, 0, 0, 255), 12);
+                drawList->AddCircleFilled(headPoint, 1.7f, IM_COL32(255, 255, 255, 255), 12);
+            }
+
+            if (variables::ESP::healthBar && hp > 0.0f) {
                 const ImU32 healthColor = IM_COL32(
-                    static_cast<int>(255 * (1.0f - box.health)),
-                    static_cast<int>(255 * box.health),
+                    static_cast<int>(255 * (1.0f - hp)),
+                    static_cast<int>(255 * hp),
                     0, 255);
 
-                const float barHeight = (dMaxY - dMinY) * box.health;
+                const float barHeight = (maxY - minY) * hp;
 
                 drawList->AddRectFilled(
-                    ImVec2(dMinX - 9, dMinY),
-                    ImVec2(dMinX - 2, dMaxY),
+                    ImVec2(minX - 9, minY),
+                    ImVec2(minX - 2, maxY),
                     IM_COL32(0, 0, 0, 200)
                 );
 
                 drawList->AddRectFilled(
-                    ImVec2(dMinX - 8, dMaxY - barHeight),
-                    ImVec2(dMinX - 3, dMaxY),
+                    ImVec2(minX - 8, maxY - barHeight),
+                    ImVec2(minX - 3, maxY),
                     healthColor
                 );
             }
 
             if (variables::ESP::names) {
                 ImVec2 textSize = ImGui::CalcTextSize(plr.name.c_str());
-                float textX = (dMinX + dMaxX) / 2.0f - textSize.x / 2.0f;
-                float textY = dMinY - textSize.y - 2;
+                float textX = (minX + maxX) / 2.0f - textSize.x / 2.0f;
+                float textY = minY - textSize.y - 2;
                 DrawOutlinedText(drawList, ImVec2(textX, textY), plr.name, IM_COL32(255, 255, 255, 255));
             }
 
             if (variables::ESP::distance) {
                 std::string distText = std::to_string(static_cast<int>(plr.distance)) + "m";
                 ImVec2 textSize = ImGui::CalcTextSize(distText.c_str());
-                float textX = (dMinX + dMaxX) / 2.0f - textSize.x / 2.0f;
-                float textY = dMaxY + 2;
+                float textX = (minX + maxX) / 2.0f - textSize.x / 2.0f;
+                float textY = maxY + 2;
                 DrawOutlinedText(drawList, ImVec2(textX, textY), distText, IM_COL32(255, 255, 255, 255));
             }
 
@@ -487,25 +581,25 @@ namespace Visuals {
 
                 switch (variables::ESP::snaplinesDestination) {
                 case 0: {
-                    destination_pos = box.head;
+                    destination_pos = headPoint;
                     break;
                 }
                 case 1: {
-                    destination_pos = ImVec2((dMinX + dMaxX) * 0.5f, dMaxY);
+                    destination_pos = ImVec2((minX + maxX) * 0.5f, maxY);
                     break;
                 }
                 case 2: {
-                    ImVec2 best = ImVec2((dMinX + dMaxX) * 0.5f, (dMinY + dMaxY) * 0.5f);
+                    ImVec2 best = ImVec2((minX + maxX) * 0.5f, (minY + maxY) * 0.5f);
                     float closest = FLT_MAX;
 
-                    auto delta = ImVec2(origin_pos.x - box.head.x, origin_pos.y - box.head.y);
+                    auto delta = ImVec2(origin_pos.x - headPoint.x, origin_pos.y - headPoint.y);
                     float distance = delta.x * delta.x + delta.y * delta.y;
                     if (distance < closest) {
                         closest = distance;
-                        best = box.head;
+                        best = headPoint;
                     }
 
-                    ImVec2 bodyPoint = ImVec2((dMinX + dMaxX) * 0.5f, dMaxY);
+                    ImVec2 bodyPoint = ImVec2((minX + maxX) * 0.5f, maxY);
                     delta = ImVec2(origin_pos.x - bodyPoint.x, origin_pos.y - bodyPoint.y);
                     distance = delta.x * delta.x + delta.y * delta.y;
                     if (distance < closest) {
@@ -516,7 +610,7 @@ namespace Visuals {
                     destination_pos = best;
                     break;
                 }
-                default: destination_pos = box.head; break;
+                default: destination_pos = headPoint; break;
                 }
 
                 switch (variables::ESP::snaplinesStyle) {

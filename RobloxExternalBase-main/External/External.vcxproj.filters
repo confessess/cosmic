@@ -158,6 +158,9 @@
     <ClInclude Include="src\core\features\test\test.h">
       <Filter>Fichiers d%27en-tête</Filter>
     </ClInclude>
+    <ClInclude Include="src\core\features\visuals\preview.h">
+      <Filter>Fichiers d%27en-tête</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Masm Include="src\memory\luck.asm">

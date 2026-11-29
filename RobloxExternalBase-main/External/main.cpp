@@ -269,8 +269,6 @@ std::int32_t main(int argc, char** argv)
 	std::thread localThread(thread);
 	std::thread animThread(animation_changer);
 
-	// 240 instead of 120: above any common panel refresh, so the overlay always
-	// has a newer frame than the game rather than every other one
 	const double frameBudget = 1.0 / 240.0;
 	auto frameStart = std::chrono::steady_clock::now();
 
@@ -288,22 +286,19 @@ std::int32_t main(int argc, char** argv)
 		}
 
 		overlay.BeginFrame();
-		overlay.RenderMenu();
 
 		ImDrawList* drawList = ImGui::GetBackgroundDrawList();
 
-		// positions and matrix gathered back to back, in the same frame they are
-		// drawn with, so a box is never projected against a matrix newer than
-		// the position it belongs to. pipeline delay is covered by the lead value.
 		PlayerCache::updateplayers();
 		const auto viewMatrix = Globals::renderEngine.GetViewMat();
 
-		// always called: it releases the lock and restores mouse acceleration
-		// when the feature is off, so a stale hold can't leave it disabled
+		Visuals::RenderESP(drawList, viewMatrix);
+
 		Aimbot::RunAimbot(viewMatrix);
 		Aimbot::RunTrigger(viewMatrix);
 		Test::Run(viewMatrix);
-		if (variables::ESP::enabled) Visuals::RenderESP(drawList, viewMatrix);
+
+		overlay.RenderMenu();
 
 		overlay.EndFrame();
 

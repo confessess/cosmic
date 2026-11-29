@@ -22,6 +22,9 @@ namespace variables {
     namespace ESP {
         inline bool enabled = false;
         inline bool boxes = false;
+        inline int boxStyle = 0;
+        inline bool headDot = true;
+        inline bool chams = false;
         inline bool names = false;
         inline bool distance = false;
         inline bool healthBar = false;

@@ -3,6 +3,7 @@
 #include <windowsx.h>
 #include <d3d11.h>
 #include <dwmapi.h>
+#include <dcomp.h>
 #include <atomic>
 #include <algorithm>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include "../../src/core/config/whitelist.h"
 #include "../../src/core/features/aimbot/aimbot.h"
 #include "../../src/core/features/test/test.h"
+#include "../../src/core/features/visuals/preview.h"
 #include "../../src/core/variables/variables.h"
 #include "../../src/core/globals/globals.h"
 #include "../../src/core/cache/cache.h"
@@ -27,6 +29,7 @@
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "dcomp.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -36,6 +39,10 @@ namespace overlay_hit {
 }
 
 inline std::atomic<float> g_wheelAccum{ 0.0f };
+
+// false: the layered window that is known to work. true: composition swap
+// chain, one less compositor hop, but it has to succeed on your machine first
+inline constexpr bool kUseComposition = false;
 
 inline ImU32 GoldU(float a) { return ImGui::ColorConvertFloat4ToU32(ImVec4(0.85f, 0.68f, 0.30f, a)); }
 
@@ -61,6 +68,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         POINT p{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         ScreenToClient(hWnd, &p);
+        if (preview_hit::active && PtInRect(&preview_hit::rect, p)) return HTCLIENT;
         return PtInRect(&overlay_hit::menuRect, p) ? HTCLIENT : HTTRANSPARENT;
     }
 
@@ -113,83 +121,233 @@ private:
 
     ID3D11Device* d3dDevice;
     ID3D11DeviceContext* d3dContext;
-    IDXGISwapChain* swapChain;
+    IDXGISwapChain1* swapChain;
     ID3D11RenderTargetView* renderTarget;
+
+    IDCompositionDevice* compDevice;
+    IDCompositionTarget* compTarget;
+    IDCompositionVisual* compVisual;
+    bool tearing = false;
 
     int clientX = 0, clientY = 0, clientW = 0, clientH = 0;
     bool affinityOn = false;
 
-    void SetupD3D11(HWND hwnd, int w, int h) {
-        DXGI_SWAP_CHAIN_DESC sd;
-        ZeroMemory(&sd, sizeof(sd));
-
-        // discard, one buffer. the flip model only honours per-pixel alpha through
-        // a composition swap chain; on a plain hwnd it presents opaque, which
-        // blacked out the whole game behind the overlay.
-        sd.BufferCount = 1;
-        sd.BufferDesc.Width = w;
-        sd.BufferDesc.Height = h;
-        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.OutputWindow = hwnd;
-        sd.SampleDesc.Count = 1;
-        sd.Windowed = TRUE;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        sd.Flags = 0;
-
-        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-        D3D_FEATURE_LEVEL obtainedLevel;
-
-        HRESULT hr = D3D11CreateDeviceAndSwapChain(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-            levels, 2, D3D11_SDK_VERSION, &sd,
-            &swapChain, &d3dDevice, &obtainedLevel, &d3dContext
-        );
-
-        if (FAILED(hr)) {
-            D3D11CreateDeviceAndSwapChain(
-                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-                levels, 2, D3D11_SDK_VERSION, &sd,
-                &swapChain, &d3dDevice, &obtainedLevel, &d3dContext
-            );
-        }
+    bool BindBackBuffer() {
+        if (!swapChain || !d3dDevice) return false;
 
         ID3D11Texture2D* backBuffer = nullptr;
-        if (swapChain) swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-        if (backBuffer) {
-            d3dDevice->CreateRenderTargetView(backBuffer, nullptr, &renderTarget);
-            backBuffer->Release();
+        if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) || !backBuffer) return false;
+
+        const HRESULT hr = d3dDevice->CreateRenderTargetView(backBuffer, nullptr, &renderTarget);
+        backBuffer->Release();
+        return SUCCEEDED(hr);
+    }
+
+    bool SetupComposition(HWND hwnd, int w, int h) {
+        IDXGIDevice* dxgiDevice = nullptr;
+        if (FAILED(d3dDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice)) || !dxgiDevice)
+            return false;
+
+        IDXGIAdapter* adapter = nullptr;
+        dxgiDevice->GetAdapter(&adapter);
+
+        IDXGIFactory2* factory = nullptr;
+        if (adapter) {
+            adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&factory);
+            adapter->Release();
         }
+
+        bool ok = false;
+
+        if (factory) {
+            DXGI_SWAP_CHAIN_DESC1 sd{};
+            sd.Width = static_cast<UINT>(w);
+            sd.Height = static_cast<UINT>(h);
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.BufferCount = 2;
+            sd.Scaling = DXGI_SCALING_STRETCH;
+            sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+            sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+
+            ok = SUCCEEDED(factory->CreateSwapChainForComposition(d3dDevice, &sd, nullptr, &swapChain))
+                && swapChain != nullptr;
+
+            if (ok) {
+                tearing = true;
+            }
+            else {
+                sd.Flags = 0;
+                ok = SUCCEEDED(factory->CreateSwapChainForComposition(d3dDevice, &sd, nullptr, &swapChain))
+                    && swapChain != nullptr;
+            }
+
+            factory->Release();
+        }
+
+        if (ok) {
+            IDCompositionDevice* comp = nullptr;
+            if (SUCCEEDED(DCompositionCreateDevice(dxgiDevice, __uuidof(IDCompositionDevice), (void**)&comp)) && comp) {
+                compDevice = comp;
+
+                if (!(SUCCEEDED(compDevice->CreateTargetForHwnd(hwnd, TRUE, &compTarget)) &&
+                    SUCCEEDED(compDevice->CreateVisual(&compVisual)) &&
+                    SUCCEEDED(compVisual->SetContent(swapChain)) &&
+                    SUCCEEDED(compTarget->SetRoot(compVisual)) &&
+                    SUCCEEDED(compDevice->Commit())))
+                {
+                    ok = false;
+                }
+            }
+            else {
+                ok = false;
+            }
+        }
+
+        dxgiDevice->Release();
+
+        if (!ok) {
+            if (compVisual) { compVisual->Release(); compVisual = nullptr; }
+            if (compTarget) { compTarget->Release(); compTarget = nullptr; }
+            if (compDevice) { compDevice->Release(); compDevice = nullptr; }
+            if (swapChain) { swapChain->Release(); swapChain = nullptr; }
+            tearing = false;
+        }
+
+        return ok;
+    }
+
+    void CreateHwndChain(HWND hwnd, int w, int h) {
+        IDXGIDevice* dxgiDevice = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory2* factory = nullptr;
+
+        if (SUCCEEDED(d3dDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice)) && dxgiDevice) {
+            dxgiDevice->GetAdapter(&adapter);
+            if (adapter) {
+                adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&factory);
+                adapter->Release();
+            }
+            dxgiDevice->Release();
+        }
+
+        if (factory) {
+            DXGI_SWAP_CHAIN_DESC1 sd{};
+            sd.Width = static_cast<UINT>(w);
+            sd.Height = static_cast<UINT>(h);
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.BufferCount = 1;
+            sd.Scaling = DXGI_SCALING_STRETCH;
+            sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            sd.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+
+            factory->CreateSwapChainForHwnd(d3dDevice, hwnd, &sd, nullptr, nullptr, &swapChain);
+            factory->Release();
+        }
+    }
+
+    void SetupSurfaces(HWND hwnd, int w, int h) {
+        if (kUseComposition) {
+            LONG ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & ~WS_EX_LAYERED) | WS_EX_NOREDIRECTIONBITMAP);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+            if (SetupComposition(hwnd, w, h) && BindBackBuffer()) {
+                printf("[*] composition path\n");
+                return;
+            }
+
+            if (compVisual) { compVisual->Release(); compVisual = nullptr; }
+            if (compTarget) { compTarget->Release(); compTarget = nullptr; }
+            if (compDevice) { compDevice->Release(); compDevice = nullptr; }
+            if (swapChain) { swapChain->Release(); swapChain = nullptr; }
+            tearing = false;
+
+            ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & ~WS_EX_NOREDIRECTIONBITMAP) | WS_EX_LAYERED);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+            SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 255, LWA_ALPHA);
+
+            MARGINS margins = { -1, -1, -1, -1 };
+            DwmExtendFrameIntoClientArea(hwnd, &margins);
+        }
+
+        CreateHwndChain(hwnd, w, h);
+
+        if (!BindBackBuffer()) printf("[!] layered chain produced no back buffer\n");
+        else printf("[*] layered path\n");
+    }
+
+    void SetupD3D11(HWND hwnd, int w, int h) {
+        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+        D3D_FEATURE_LEVEL obtained{};
+
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
+            &d3dDevice, &obtained, &d3dContext);
+
+        if (FAILED(hr)) {
+            D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
+                &d3dDevice, &obtained, &d3dContext);
+        }
+
+        if (!d3dDevice || !d3dContext) {
+            printf("[!] d3d11 device creation failed\n");
+            return;
+        }
+
+        // default is three queued frames. one is the difference between
+        // responsive and behind, and it works on either surface
+        IDXGIDevice1* dxgiDevice1 = nullptr;
+        if (SUCCEEDED(d3dDevice->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgiDevice1)) && dxgiDevice1) {
+            dxgiDevice1->SetMaximumFrameLatency(1);
+            dxgiDevice1->Release();
+        }
+
+        SetupSurfaces(hwnd, w, h);
     }
 
     void ResizeSwapChain(int w, int h) {
         if (!swapChain || !d3dContext) return;
+
         if (renderTarget) { renderTarget->Release(); renderTarget = nullptr; }
         d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
 
-        if (FAILED(swapChain->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0))) {
-            // a failed resize leaves no target at all, so rebuild the whole chain
-            // rather than presenting nothing until the next successful one
+        if (FAILED(swapChain->ResizeBuffers(0, static_cast<UINT>(w), static_cast<UINT>(h),
+            DXGI_FORMAT_UNKNOWN, 0))) {
             CleanupD3D11();
             SetupD3D11(windowHandle, w, h);
             return;
         }
 
-        ID3D11Texture2D* backBuffer = nullptr;
-        if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
-            d3dDevice->CreateRenderTargetView(backBuffer, nullptr, &renderTarget);
-            backBuffer->Release();
+        BindBackBuffer();
+
+        if (compVisual && swapChain && compDevice) {
+            compVisual->SetContent(swapChain);
+            compDevice->Commit();
         }
     }
 
     void CleanupD3D11() {
         if (renderTarget) { renderTarget->Release(); renderTarget = nullptr; }
+        if (compVisual) { compVisual->Release(); compVisual = nullptr; }
+        if (compTarget) { compTarget->Release(); compTarget = nullptr; }
+        if (compDevice) { compDevice->Release(); compDevice = nullptr; }
         if (swapChain) { swapChain->Release(); swapChain = nullptr; }
         if (d3dContext) { d3dContext->Release(); d3dContext = nullptr; }
         if (d3dDevice) { d3dDevice->Release(); d3dDevice = nullptr; }
     }
 
-    void ApplyStyle() {
+    void ApplyStyle()
+    {
         ImGuiStyle& s = ImGui::GetStyle();
 
         s.WindowPadding = ImVec2(14, 12);
@@ -256,7 +414,8 @@ private:
 
 public:
     OverlayWindow() : windowHandle(nullptr), d3dDevice(nullptr), d3dContext(nullptr),
-        swapChain(nullptr), renderTarget(nullptr) {
+        swapChain(nullptr), renderTarget(nullptr), compDevice(nullptr),
+        compTarget(nullptr), compVisual(nullptr) {
         ZeroMemory(&windowClass, sizeof(windowClass));
     }
 
@@ -267,7 +426,10 @@ public:
         windowClass.hInstance = GetModuleHandleW(nullptr);
         windowClass.lpszClassName = L"Roblox External";
 
-        if (!RegisterClassExW(&windowClass)) return false;
+        if (!RegisterClassExW(&windowClass)) {
+            printf("[!] RegisterClassExW failed %lu\n", GetLastError());
+            return false;
+        }
 
         const int screenW = GetSystemMetrics(SM_CXSCREEN);
         const int screenH = GetSystemMetrics(SM_CYSCREEN);
@@ -279,7 +441,10 @@ public:
             nullptr, nullptr, windowClass.hInstance, nullptr
         );
 
-        if (!windowHandle) return false;
+        if (!windowHandle) {
+            printf("[!] CreateWindowExW failed %lu\n", GetLastError());
+            return false;
+        }
 
         SetLayeredWindowAttributes(windowHandle, RGB(0, 0, 0), 255, LWA_ALPHA);
 
@@ -313,7 +478,7 @@ public:
         cfg.PixelSnapH = true;
 
         ImFont* body = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f, &cfg);
-        if (!body) body = io.Fonts->AddFontDefault();
+        if (!body) io.Fonts->AddFontDefault();
         io.FontDefault = body;
 
         ApplyStyle();
@@ -389,6 +554,8 @@ public:
     void RenderMenu() {
         if (!variables::menuOpen || !overlay_hit::menuOpen) return;
 
+        variables::selectedTab = -1;
+
         ImGui::SetNextWindowSize(ImVec2(780.0f, 440.0f), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowPos(ImVec2(120.0f, 90.0f), ImGuiCond_FirstUseEver);
 
@@ -446,8 +613,6 @@ public:
                             ImGui::Checkbox("Force scriptable camera", &variables::Aimbot::cameraScriptable);
                             ImGui::Checkbox("Flip direction", &variables::Aimbot::camFlip);
                             if (Globals::camera.Addr != 0) {
-                                // temporary: every offset in the camera struct that
-                                // reads back as something an enum could plausibly be
                                 const uintptr_t c = Globals::camera.Addr;
                                 for (uintptr_t o = 0x100; o <= 0x1b0; o += 4) {
                                     const int v = memory->read<int>(c + o);
@@ -625,14 +790,23 @@ public:
             }
 
             if (ImGui::BeginTabItem("ESP")) {
+                variables::selectedTab = 1;
+
                 if (ImGui::BeginTable("##esp", 2, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextColumn();
                     Section("Draw");
                     if (ImGui::Checkbox("Enable ESP", &variables::ESP::enabled)) Config::SyncMask();
                     if (ImGui::Checkbox("Boxes", &variables::ESP::boxes)) Config::SyncMask();
+                    if (variables::ESP::boxes) {
+                        const char* styles[] = { "Outline", "Corners", "Both" };
+                        ImGui::SetNextItemWidth(-1);
+                        if (ImGui::Combo("##boxstyle", &variables::ESP::boxStyle, styles, 3)) Config::SyncMask();
+                    }
+                    if (ImGui::Checkbox("Head dot", &variables::ESP::headDot)) Config::SyncMask();
                     if (ImGui::Checkbox("Names", &variables::ESP::names)) Config::SyncMask();
                     if (ImGui::Checkbox("Distance", &variables::ESP::distance)) Config::SyncMask();
                     if (ImGui::Checkbox("Health bar", &variables::ESP::healthBar)) Config::SyncMask();
+                    if (ImGui::Checkbox("Chams", &variables::ESP::chams)) Config::SyncMask();
                     if (ImGui::Checkbox("Dead check", &variables::ESP::deadCheck)) Config::SyncMask();
                     ImGui::Checkbox("Team check", &variables::teamCheck);
 
@@ -642,7 +816,7 @@ public:
                     if (variables::ESP::skeleton) {
                         ImGui::SetNextItemWidth(-1);
                         ImGui::SliderFloat("##skelT", &variables::ESP::skeletonThickness, 0.5f, 5.0f, "Thickness  %.1f");
-                        ImGui::Checkbox("Outline", &variables::ESP::skeletonOutline);
+                        ImGui::Checkbox("Outline##skel", &variables::ESP::skeletonOutline);
                     }
 
                     Section("Snaplines");
@@ -660,7 +834,7 @@ public:
                         ImGui::Combo("##style", &variables::ESP::snaplinesStyle, styles, IM_ARRAYSIZE(styles));
                         ImGui::SetNextItemWidth(-1);
                         ImGui::SliderFloat("##snapT", &variables::ESP::snaplinesThickness, 0.5f, 5.0f, "Thickness  %.1f");
-                        ImGui::Checkbox("Outline", &variables::ESP::snaplinesOutline);
+                        ImGui::Checkbox("Outline##snap", &variables::ESP::snaplinesOutline);
                     }
                     ImGui::EndTable();
                 }
@@ -799,26 +973,8 @@ public:
         }
 
         ImGui::End();
-    }
 
-    void render(ImDrawList* drawList)
-    {
-        if (!drawList) return;
-        if (!variables::Aimbot::showFOV) return;
-
-        HWND game = FindWindowW(nullptr, L"Roblox");
-        if (!game) return;
-
-        POINT p{};
-        if (!GetCursorPos(&p)) return;
-        ScreenToClient(game, &p);
-
-        const ImVec2 center(static_cast<float>(p.x), static_cast<float>(p.y));
-        const float radius = variables::Aimbot::fovRadius;
-
-        drawList->AddCircle(center, radius, IM_COL32(0, 0, 0, 200), 96, 3.0f);
-        drawList->AddCircle(center, radius, IM_COL32(255, 255, 255, 230), 96, 1.0f);
-        drawList->AddCircleFilled(center, 2.5f, IM_COL32(255, 255, 255, 170));
+        Preview::RenderPreview(Device());
     }
 
     void EndFrame() {
@@ -833,8 +989,7 @@ public:
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         }
 
-        // always present, even without a target, so the flip chain keeps cycling
-        swapChain->Present(0, 0);
+        swapChain->Present(0, (tearing && compVisual) ? DXGI_PRESENT_ALLOW_TEARING : 0);
     }
 
     void Cleanup() {
@@ -860,4 +1015,5 @@ public:
     }
 
     HWND GetWindowHandle() const { return windowHandle; }
+    ID3D11Device* Device() const { return d3dDevice; }
 };

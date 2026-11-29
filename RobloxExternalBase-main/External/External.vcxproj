@@ -53,6 +53,7 @@
     <ClInclude Include="src\core\config\whitelist.h" />
     <ClInclude Include="src\core\features\exploits\exploits.h" />
     <ClInclude Include="src\core\features\test\test.h" />
+    <ClInclude Include="src\core\features\visuals\preview.h" />
     <ClInclude Include="src\core\features\visuals\visuals.h" />
     <ClInclude Include="src\core\globals\globals.h" />
     <ClInclude Include="src\core\profiles\profiles.h" />
