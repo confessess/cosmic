@@ -36,32 +36,142 @@ namespace Visuals {
 
     inline int RefreshHz()
     {
-        static const int hz = []
-            {
-                DEVMODEW dm{};
-                dm.dmSize = sizeof(dm);
-                if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
-                    return int(dm.dmDisplayFrequency);
-                return 60;
+        static const int hz = [] {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
+                return int(dm.dmDisplayFrequency);
+            return 60;
             }();
         return hz;
     }
 
-    // thanks to (@whowould) on github
-    inline auto is_r6_body(std::string_view name) -> bool
+    // part slots. r6 folds its single segment parts onto the upper slots, so the
+    // drawing code is one set of index pairs per rig instead of a name lookup
+    enum : int {
+        P_HEAD = 0, P_TORSO, P_UPPER_TORSO, P_LOWER_TORSO,
+        P_L_UP_ARM, P_L_LO_ARM, P_L_HAND,
+        P_R_UP_ARM, P_R_LO_ARM, P_R_HAND,
+        P_L_UP_LEG, P_L_LO_LEG, P_L_FOOT,
+        P_R_UP_LEG, P_R_LO_LEG, P_R_FOOT,
+        P_HRP, P_COUNT
+    };
+
+    struct Bones
     {
-        return name == "Head" || name == "Torso"
-            || name == "Left Arm" || name == "Right Arm"
-            || name == "Left Leg" || name == "Right Leg";
+        uintptr_t part[P_COUNT]{};
+        bool r6 = false;
+        uint64_t at = 0;
+    };
+
+    // one child list walk per character instead of two walks per bone per frame.
+    // the walk was the expensive part; the addresses themselves only change on
+    // respawn, so the entry is rebuilt on a slow tick and on a missing root
+    inline std::unordered_map<uintptr_t, Bones> g_bones;
+
+    inline const Bones& GetBones(RBX::RbxInstance character)
+    {
+        static const Bones empty{};
+
+        auto it = g_bones.find(character.Addr);
+        if (it != g_bones.end() && it->second.at != 0 &&
+            GetTickCount64() - it->second.at < 2000 &&
+            it->second.part[P_HRP] != 0 && it->second.part[P_HEAD] != 0) {
+            return it->second;
+        }
+
+        Bones b{};
+        b.at = GetTickCount64();
+
+        for (auto& child : character.GetChildList()) {
+            const std::string n = child.GetName();
+            int idx = -1;
+
+            if (n == "Head") idx = P_HEAD;
+            else if (n == "Torso") { idx = P_TORSO; b.r6 = true; }
+            else if (n == "UpperTorso") idx = P_UPPER_TORSO;
+            else if (n == "LowerTorso") idx = P_LOWER_TORSO;
+            else if (n == "Left Arm") idx = P_L_UP_ARM;
+            else if (n == "Right Arm") idx = P_R_UP_ARM;
+            else if (n == "Left Leg") idx = P_L_UP_LEG;
+            else if (n == "Right Leg") idx = P_R_UP_LEG;
+            else if (n == "LeftUpperArm") idx = P_L_UP_ARM;
+            else if (n == "LeftLowerArm") idx = P_L_LO_ARM;
+            else if (n == "LeftHand") idx = P_L_HAND;
+            else if (n == "RightUpperArm") idx = P_R_UP_ARM;
+            else if (n == "RightLowerArm") idx = P_R_LO_ARM;
+            else if (n == "RightHand") idx = P_R_HAND;
+            else if (n == "LeftUpperLeg") idx = P_L_UP_LEG;
+            else if (n == "LeftLowerLeg") idx = P_L_LO_LEG;
+            else if (n == "LeftFoot") idx = P_L_FOOT;
+            else if (n == "RightUpperLeg") idx = P_R_UP_LEG;
+            else if (n == "RightLowerLeg") idx = P_R_LO_LEG;
+            else if (n == "RightFoot") idx = P_R_FOOT;
+            else if (n == "HumanoidRootPart") idx = P_HRP;
+
+            if (idx >= 0) b.part[idx] = child.Addr;
+        }
+
+        if (b.part[P_HEAD] == 0 && b.part[P_HRP] == 0) return empty;
+
+        g_bones[character.Addr] = b;
+        return g_bones[character.Addr];
     }
-    // thanks to (@whowould) on github
-    inline auto is_r15_body(std::string_view name) -> bool
+
+    struct PartSample
     {
-        return name == "Head" || name == "UpperTorso" || name == "LowerTorso"
-            || name == "LeftUpperArm" || name == "LeftLowerArm" || name == "LeftHand"
-            || name == "RightUpperArm" || name == "RightLowerArm" || name == "RightHand"
-            || name == "LeftUpperLeg" || name == "LeftLowerLeg" || name == "LeftFoot"
-            || name == "RightUpperLeg" || name == "RightLowerLeg" || name == "RightFoot";
+        bool ok = false;
+        uintptr_t prim = 0;
+        RBX::Vec3 pos{}, right{}, up{}, look{};
+    };
+
+    struct PartFrame
+    {
+        uint64_t frame = 0;
+        bool r6 = false;
+        PartSample s[P_COUNT];
+    };
+
+    // every live part read for one character, once per frame. the skeleton, the
+    // chams and the box all consume this instead of each doing their own reads,
+    // which is what turns 28 position reads into 16
+    inline std::unordered_map<uintptr_t, PartFrame> g_partFrames;
+
+    inline PartFrame& SampleParts(RBX::RbxInstance character)
+    {
+        PartFrame& f = g_partFrames[character.Addr];
+        if (f.frame == g_frame) return f;
+
+        f.frame = g_frame;
+
+        const Bones& b = GetBones(character);
+        f.r6 = b.r6;
+
+        for (int i = 0; i < P_COUNT; ++i) {
+            PartSample& s = f.s[i];
+            s.ok = false;
+            s.prim = 0;
+
+            if (b.part[i] == 0) continue;
+
+            RBX::RbxInstance part(b.part[i]);
+            const uintptr_t prim = part.GetPrimitivePtr();
+            if (prim == 0) continue;
+
+            const RBX::CFrame cf = part.GetCFrame();
+            const RBX::Vec3 pos = cf.GetPosition();
+
+            if (!std::isfinite(pos.X) || !std::isfinite(pos.Y) || !std::isfinite(pos.Z)) continue;
+
+            s.pos = pos;
+            s.right = cf.GetRightVector();
+            s.up = cf.GetUpVector();
+            s.look = cf.GetLookVector();
+            s.prim = prim;
+            s.ok = true;
+        }
+
+        return f;
     }
 
     inline void DrawOutlinedText(ImDrawList* drawList, const ImVec2& pos, const std::string& text, ImU32 textColor) {
@@ -109,61 +219,151 @@ namespace Visuals {
         drawList->AddCircle(centre, radius, IM_COL32(255, 255, 255, 190), 0, 1.5f);
     }
 
+    // oriented box built from the root part's own axes, so it turns with the
+    // character instead of staying screen aligned. corners come from world
+    // positions, so the lead applies to it like everything else
+    // oriented box built from the root part's own axes, so it turns with the
+    // character instead of staying screen aligned. width and depth are measured
+    // from the limb positions, so the arms end up inside it instead of poking
+    // out the sides
+    inline void Draw3DBox(ImDrawList* drawList, const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
+        const PartFrame& frame, const RBX::Vec3& rootPos, const RBX::Vec3& topPos,
+        const RBX::Vec3& bottomPos, const RBX::Vec3& worldOffset, ImU32 color, float thickness)
+    {
+        if (std::fabs(topPos.Y - bottomPos.Y) < 0.1f) return;
+
+        RBX::Vec3 right = frame.s[P_HRP].right;
+        RBX::Vec3 look = frame.s[P_HRP].look;
+
+        const auto unit = [](RBX::Vec3& v, const RBX::Vec3& fallback) {
+            const float l = std::sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+            if (!std::isfinite(l) || l < 0.0001f) { v = fallback; return; }
+            v.X /= l; v.Y /= l; v.Z /= l;
+            };
+
+        unit(right, RBX::Vec3{ 1.0f, 0.0f, 0.0f });
+        unit(look, RBX::Vec3{ 0.0f, 0.0f, 1.0f });
+
+        const RBX::Vec3 centre = {
+            rootPos.X + worldOffset.X,
+            (topPos.Y + bottomPos.Y) * 0.5f,
+            rootPos.Z + worldOffset.Z
+        };
+
+        const float halfH = std::fabs(topPos.Y - bottomPos.Y) * 0.5f;
+
+        // every part supports the box, so an outstretched arm widens it. the
+        // offset is horizontal only, because a limb tilted up or down must not
+        // stretch the box along an axis it is not actually out on
+        static const int bound[] = {
+            P_HEAD, P_TORSO, P_UPPER_TORSO, P_LOWER_TORSO,
+            P_L_UP_ARM, P_L_LO_ARM, P_L_HAND, P_R_UP_ARM, P_R_LO_ARM, P_R_HAND,
+            P_L_UP_LEG, P_L_LO_LEG, P_L_FOOT, P_R_UP_LEG, P_R_LO_LEG, P_R_FOOT
+        };
+
+        float halfW = halfH * 0.34f;
+        float halfD = halfH * 0.22f;
+
+        for (int idx : bound) {
+            const PartSample& s = frame.s[idx];
+            if (!s.ok || s.prim == 0) continue;
+
+            const RBX::Vec3 size = memory->read<RBX::Vec3>(s.prim + Offsets::Primitive::Size);
+            if (!std::isfinite(size.X) || !std::isfinite(size.Y) || !std::isfinite(size.Z)) continue;
+
+            const float rad = 0.5f * (std::max)(size.X, (std::max)(size.Y, size.Z));
+
+            const float dx = s.pos.X - rootPos.X;
+            const float dz = s.pos.Z - rootPos.Z;
+
+            const float alongR = std::fabs(dx * right.X + dz * right.Z) + rad;
+            const float alongL = std::fabs(dx * look.X + dz * look.Z) + rad;
+
+            if (alongR > halfW) halfW = alongR;
+            if (alongL > halfD) halfD = alongL;
+        }
+
+        // bounds scale with the body, so a scaled avatar gets a proportionally
+        // wider box instead of hitting a fixed ceiling below its own arms
+        halfW = std::clamp(halfW, halfH * 0.34f, halfH * 1.15f);
+        halfD = std::clamp(halfD, halfH * 0.22f, halfH * 0.95f);
+
+        RBX::Vec3 corner[8];
+        for (int i = 0; i < 8; ++i) {
+            const float sx = (i & 1) ? 1.0f : -1.0f;
+            const float sy = (i & 2) ? 1.0f : -1.0f;
+            const float sz = (i & 4) ? 1.0f : -1.0f;
+
+            corner[i] = {
+                centre.X + right.X * halfW * sx + look.X * halfD * sz,
+                centre.Y + halfH * sy,
+                centre.Z + right.Z * halfW * sx + look.Z * halfD * sz
+            };
+        }
+
+        RBX::Vec2 screen[8];
+        for (int i = 0; i < 8; ++i)
+            if (!W2S::WorldToScreen(corner[i], viewMatrix, dimensions, screen[i])) return;
+
+        static const int edges[12][2] = {
+            { 0,1 },{ 2,3 },{ 4,5 },{ 6,7 },
+            { 0,2 },{ 1,3 },{ 4,6 },{ 5,7 },
+            { 0,4 },{ 1,5 },{ 2,6 },{ 3,7 }
+        };
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const ImU32 col = pass == 0 ? IM_COL32(0, 0, 0, 255) : color;
+            const float thick = pass == 0 ? thickness + 2.0f : thickness;
+
+            for (int i = 0; i < 12; ++i)
+                DrawLine(drawList, ImVec2(screen[edges[i][0]].X, screen[edges[i][0]].Y),
+                    ImVec2(screen[edges[i][1]].X, screen[edges[i][1]].Y), col, thick, false);
+        }
+    }
+
     // part silhouettes only. corners come from each part's own cframe so the fill
     // follows the part rather than its world axis box, and no edge is stroked so
     // it reads as a body overlay instead of a stack of rectangles
-    inline void DrawChams(ImDrawList* drawList, RBX::RbxInstance character, bool isR6,
+    inline void DrawChams(ImDrawList* drawList, const PartFrame& frame,
         const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
-        ImU32 fill, ImU32 edge, const RBX::Vec3& worldOffset = RBX::Vec3{})
+        ImU32 fill, const RBX::Vec3& worldOffset = RBX::Vec3{})
     {
-        (void)edge;
-
-        static const char* r6parts[] = {
-            "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg"
-        };
-        static const char* r15parts[] = {
-            "Head", "UpperTorso", "LowerTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand",
-            "RightUpperArm", "RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg",
-            "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"
+        static const int r6[] = { P_HEAD, P_TORSO, P_L_UP_ARM, P_R_UP_ARM, P_L_UP_LEG, P_R_UP_LEG };
+        static const int r15[] = {
+            P_HEAD, P_UPPER_TORSO, P_LOWER_TORSO, P_L_UP_ARM, P_L_LO_ARM, P_L_HAND,
+            P_R_UP_ARM, P_R_LO_ARM, P_R_HAND, P_L_UP_LEG, P_L_LO_LEG, P_L_FOOT,
+            P_R_UP_LEG, P_R_LO_LEG, P_R_FOOT
         };
 
-        const char** list = isR6 ? r6parts : r15parts;
-        const int count = isR6 ? 6 : 15;
+        const int* list = frame.r6 ? r6 : r15;
+        const int count = frame.r6 ? 6 : 15;
+
+        std::vector<rbx::vector2_t> pts;
+        pts.reserve(8);
 
         for (int i = 0; i < count; ++i) {
-            auto part = character.FindChild(list[i]);
-            if (part.Addr == 0) continue;
+            const PartSample& s = frame.s[list[i]];
+            if (!s.ok || s.prim == 0) continue;
 
-            const auto prim = part.GetPrimitivePtr();
-            if (prim == 0) continue;
-
-            const RBX::CFrame cf = part.GetCFrame();
-            const RBX::Vec3 pos = cf.GetPosition();
-            const RBX::Vec3 right = cf.GetRightVector();
-            const RBX::Vec3 up = cf.GetUpVector();
-            const RBX::Vec3 look = cf.GetLookVector();
-            const RBX::Vec3 size = memory->read<RBX::Vec3>(prim + Offsets::Primitive::Size);
-
-            if (!std::isfinite(pos.X) || !std::isfinite(pos.Y) || !std::isfinite(pos.Z)) continue;
+            const RBX::Vec3 size = memory->read<RBX::Vec3>(s.prim + Offsets::Primitive::Size);
             if (!std::isfinite(size.X) || !std::isfinite(size.Y) || !std::isfinite(size.Z)) continue;
 
             const float hx = (std::max)(size.X, 0.1f) * 0.5f;
             const float hy = (std::max)(size.Y, 0.1f) * 0.5f;
             const float hz = (std::max)(size.Z, 0.1f) * 0.5f;
 
-            std::vector<rbx::vector2_t> pts;
-            pts.reserve(8);
-
+            pts.clear();
             bool ok = true;
+
             for (int c = 0; c < 8; ++c) {
                 const float sx = (c & 1) ? hx : -hx;
                 const float sy = (c & 2) ? hy : -hy;
                 const float sz = (c & 4) ? hz : -hz;
 
                 const RBX::Vec3 corner = {
-                    pos.X + right.X * sx + up.X * sy + look.X * sz + worldOffset.X,
-                    pos.Y + right.Y * sx + up.Y * sy + look.Y * sz + worldOffset.Y,
-                    pos.Z + right.Z * sx + up.Z * sy + look.Z * sz + worldOffset.Z
+                    s.pos.X + s.right.X * sx + s.up.X * sy + s.look.X * sz + worldOffset.X,
+                    s.pos.Y + s.right.Y * sx + s.up.Y * sy + s.look.Y * sz + worldOffset.Y,
+                    s.pos.Z + s.right.Z * sx + s.up.Z * sy + s.look.Z * sz + worldOffset.Z
                 };
 
                 RBX::Vec2 screen{};
@@ -185,84 +385,70 @@ namespace Visuals {
         }
     }
 
-    inline void DrawSkeletonBone(ImDrawList* drawList, const RBX::Vec3& pos1, const RBX::Vec3& pos2,
+    inline void DrawBone(ImDrawList* drawList, const PartFrame& frame, int a, int b,
         const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
-        ImU32 color, float thickness, bool outline, const RBX::Vec3& worldOffset = RBX::Vec3{}) {
-        const RBX::Vec3 a = { pos1.X + worldOffset.X, pos1.Y + worldOffset.Y, pos1.Z + worldOffset.Z };
-        const RBX::Vec3 b = { pos2.X + worldOffset.X, pos2.Y + worldOffset.Y, pos2.Z + worldOffset.Z };
+        ImU32 color, float thickness, bool outline, const RBX::Vec3& worldOffset)
+    {
+        if (a >= P_COUNT || b >= P_COUNT) return;
 
-        RBX::Vec2 screenPos1{}, screenPos2{};
-        bool visible1 = W2S::WorldToScreen(a, viewMatrix, dimensions, screenPos1);
-        bool visible2 = W2S::WorldToScreen(b, viewMatrix, dimensions, screenPos2);
+        const PartSample& pa = frame.s[a];
+        const PartSample& pb = frame.s[b];
+        if (!pa.ok || !pb.ok) return;
 
-        if (visible1 && visible2) {
-            ImVec2 start(screenPos1.X, screenPos1.Y);
-            ImVec2 end(screenPos2.X, screenPos2.Y);
-            DrawLine(drawList, start, end, color, thickness, outline);
-        }
+        const RBX::Vec3 p1 = { pa.pos.X + worldOffset.X, pa.pos.Y + worldOffset.Y, pa.pos.Z + worldOffset.Z };
+        const RBX::Vec3 p2 = { pb.pos.X + worldOffset.X, pb.pos.Y + worldOffset.Y, pb.pos.Z + worldOffset.Z };
+
+        RBX::Vec2 s1{}, s2{};
+        if (!W2S::WorldToScreen(p1, viewMatrix, dimensions, s1)) return;
+        if (!W2S::WorldToScreen(p2, viewMatrix, dimensions, s2)) return;
+
+        DrawLine(drawList, ImVec2(s1.X, s1.Y), ImVec2(s2.X, s2.Y), color, thickness, outline);
     }
 
-    inline void DrawSkeletonConnection(ImDrawList* drawList, RBX::RbxInstance character,
-        std::string_view fromName, std::string_view toName, bool isR6,
-        const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
-        ImU32 color, float thickness, bool outline, const RBX::Vec3& worldOffset = RBX::Vec3{}) {
-        const auto isBodyPart = [isR6](std::string_view name) {
-            return isR6 ? is_r6_body(name) : is_r15_body(name);
-            };
-
-        if (!isBodyPart(fromName) || !isBodyPart(toName)) return;
-
-        auto from = character.FindChild(std::string(fromName));
-        auto to = character.FindChild(std::string(toName));
-        if (from.Addr == 0 || to.Addr == 0) return;
-
-        const auto fromPos = from.GetPos();
-        const auto toPos = to.GetPos();
-        if (!std::isfinite(fromPos.X) || !std::isfinite(fromPos.Y) || !std::isfinite(fromPos.Z)
-            || !std::isfinite(toPos.X) || !std::isfinite(toPos.Y) || !std::isfinite(toPos.Z)) return;
-
-        DrawSkeletonBone(drawList, fromPos, toPos, viewMatrix, dimensions, color, thickness, outline, worldOffset);
-    }
-
-    inline void RenderSkeleton(ImDrawList* drawList, RBX::RbxInstance character,
-        const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions, bool isR6,
-        const RBX::Vec3& worldOffset = RBX::Vec3{}) {
+    inline void RenderSkeleton(ImDrawList* drawList, const PartFrame& frame,
+        const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions, const RBX::Vec3& worldOffset)
+    {
         const ImU32 boneColor = IM_COL32(255, 255, 255, 255);
         const float thickness = variables::ESP::skeletonThickness;
         const bool outline = variables::ESP::skeletonOutline;
 
-        if (isR6) {
-            DrawSkeletonConnection(drawList, character, "Head", "Torso", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-            DrawSkeletonConnection(drawList, character, "Torso", "Left Arm", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-            DrawSkeletonConnection(drawList, character, "Torso", "Right Arm", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-            DrawSkeletonConnection(drawList, character, "Torso", "Left Leg", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-            DrawSkeletonConnection(drawList, character, "Torso", "Right Leg", true, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        const auto bone = [&](int a, int b) {
+            DrawBone(drawList, frame, a, b, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+            };
+
+        if (frame.r6) {
+            bone(P_HEAD, P_TORSO);
+            bone(P_TORSO, P_L_UP_ARM);
+            bone(P_TORSO, P_R_UP_ARM);
+            bone(P_TORSO, P_L_UP_LEG);
+            bone(P_TORSO, P_R_UP_LEG);
             return;
         }
 
-        DrawSkeletonConnection(drawList, character, "Head", "UpperTorso", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "UpperTorso", "LowerTorso", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        bone(P_HEAD, P_UPPER_TORSO);
+        bone(P_UPPER_TORSO, P_LOWER_TORSO);
 
-        DrawSkeletonConnection(drawList, character, "UpperTorso", "LeftUpperArm", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "LeftUpperArm", "LeftLowerArm", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "LeftLowerArm", "LeftHand", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        bone(P_UPPER_TORSO, P_L_UP_ARM);
+        bone(P_L_UP_ARM, P_L_LO_ARM);
+        bone(P_L_LO_ARM, P_L_HAND);
 
-        DrawSkeletonConnection(drawList, character, "UpperTorso", "RightUpperArm", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "RightUpperArm", "RightLowerArm", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "RightLowerArm", "RightHand", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        bone(P_UPPER_TORSO, P_R_UP_ARM);
+        bone(P_R_UP_ARM, P_R_LO_ARM);
+        bone(P_R_LO_ARM, P_R_HAND);
 
-        const auto legAnchor = character.FindChild("LowerTorso").Addr != 0 ? "LowerTorso" : "UpperTorso";
-        DrawSkeletonConnection(drawList, character, legAnchor, "LeftUpperLeg", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "LeftUpperLeg", "LeftLowerLeg", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "LeftLowerLeg", "LeftFoot", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        const int legs = frame.s[P_LOWER_TORSO].ok ? P_LOWER_TORSO : P_UPPER_TORSO;
 
-        DrawSkeletonConnection(drawList, character, legAnchor, "RightUpperLeg", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "RightUpperLeg", "RightLowerLeg", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
-        DrawSkeletonConnection(drawList, character, "RightLowerLeg", "RightFoot", false, viewMatrix, dimensions, boneColor, thickness, outline, worldOffset);
+        bone(legs, P_L_UP_LEG);
+        bone(P_L_UP_LEG, P_L_LO_LEG);
+        bone(P_L_LO_LEG, P_L_FOOT);
+
+        bone(legs, P_R_UP_LEG);
+        bone(P_R_UP_LEG, P_R_LO_LEG);
+        bone(P_R_LO_LEG, P_R_FOOT);
     }
 
     inline bool GetViewportSize(RBX::Vec2& dimensions) {
-        HWND game = WindowUtil::FindForProcess(memory->get_process_id());
+        HWND game = W2S::GameWindow();
         if (game) {
             RECT cr{};
             if (GetClientRect(game, &cr)) {
@@ -306,6 +492,8 @@ namespace Visuals {
                 if (g_frame - it->second > 240) {
                     g_lastRoot.erase(it->first);
                     g_worldVel.erase(it->first);
+                    g_bones.erase(it->first);
+                    g_partFrames.erase(it->first);
                     it = g_seen.erase(it);
                 }
                 else ++it;
@@ -368,36 +556,26 @@ namespace Visuals {
             if (!plr.isValid) continue;
             if (localCharacter.Addr != 0 && plr.characterAddr == localCharacter.Addr) continue;
 
-            auto character = RBX::RbxInstance(plr.characterAddr);
-            auto head = character.FindChild("Head");
-            auto torso = character.FindChild("Torso");
-            bool isR6 = (torso.Addr != 0);
+            PartFrame& pf = SampleParts(RBX::RbxInstance(plr.characterAddr));
+            const bool isR6 = pf.r6;
 
-            RBX::RbxInstance hrp = character.FindChild("HumanoidRootPart");
+            const bool haveHead = pf.s[P_HEAD].ok;
+            const bool haveRoot = pf.s[P_HRP].ok;
 
-            RBX::Vec3 hrpPos = plr.position;
-            if (hrp.Addr != 0) {
-                const auto liveRootPos = hrp.GetPos();
-                if (std::isfinite(liveRootPos.X) && std::isfinite(liveRootPos.Y) && std::isfinite(liveRootPos.Z))
-                    hrpPos = liveRootPos;
-            }
-
-            RBX::Vec3 headPos = { hrpPos.X, hrpPos.Y + 2.5f, hrpPos.Z };
-            if (head.Addr != 0) {
-                const auto liveHeadPos = head.GetPos();
-                if (std::isfinite(liveHeadPos.X) && std::isfinite(liveHeadPos.Y) && std::isfinite(liveHeadPos.Z))
-                    headPos = liveHeadPos;
-            }
+            RBX::Vec3 hrpPos = haveRoot ? pf.s[P_HRP].pos : plr.position;
+            RBX::Vec3 headPos = haveHead
+                ? pf.s[P_HEAD].pos
+                : RBX::Vec3{ hrpPos.X, hrpPos.Y + 2.5f, hrpPos.Z };
 
             RBX::Vec3 worldOffset{};
             if (leadSec > 0.0f) {
                 const RBX::Vec3& wv = g_worldVel[plr.characterAddr];
                 worldOffset = { wv.X * leadFrames, wv.Y * leadFrames, wv.Z * leadFrames };
 
-                const float len = std::sqrt(worldOffset.X * worldOffset.X
+                const float olen = std::sqrt(worldOffset.X * worldOffset.X
                     + worldOffset.Y * worldOffset.Y + worldOffset.Z * worldOffset.Z);
-                if (len > kMaxLeadStuds) {
-                    const float s = kMaxLeadStuds / len;
+                if (olen > kMaxLeadStuds) {
+                    const float s = kMaxLeadStuds / olen;
                     worldOffset.X *= s;
                     worldOffset.Y *= s;
                     worldOffset.Z *= s;
@@ -458,28 +636,30 @@ namespace Visuals {
             g_seen[plr.characterAddr] = g_frame;
 
             if (variables::ESP::skeleton) {
-                RenderSkeleton(drawList, character, viewMatrix, dimensions, isR6, worldOffset);
+                RenderSkeleton(drawList, pf, viewMatrix, dimensions, worldOffset);
             }
 
             if (variables::ESP::chams)
-                DrawChams(drawList, character, isR6, viewMatrix, dimensions,
-                    IM_COL32(130, 215, 255, 80), IM_COL32(130, 215, 255, 190),
-                    worldOffset);
+                DrawChams(drawList, pf, viewMatrix, dimensions, IM_COL32(130, 215, 255, 80), worldOffset);
 
             const ImU32 boxCol = IM_COL32(255, 255, 255, 255);
             const float boxThick = 1.0f;
             const int boxStyle = variables::ESP::boxStyle;
 
             if (variables::ESP::boxes) {
-                if (boxStyle == 0 || boxStyle == 2) {
+                if (boxStyle == 0) {
                     drawList->AddRect(ImVec2(minX, minY), ImVec2(maxX, maxY),
                         IM_COL32(0, 0, 0, 255), 0.0f, 0, boxThick + 2.0f);
                     drawList->AddRect(ImVec2(minX, minY), ImVec2(maxX, maxY),
                         boxCol, 0.0f, 0, boxThick);
                 }
-                if (boxStyle == 1 || boxStyle == 2) {
+                else if (boxStyle == 1) {
                     DrawCorners(drawList, ImVec2(minX, minY), ImVec2(maxX, maxY),
                         boxCol, boxThick, true);
+                }
+                else if (boxStyle == 2) {
+                    Draw3DBox(drawList, viewMatrix, dimensions, pf, hrpPos, topPos, bottomPos,
+                        worldOffset, boxCol, boxThick);
                 }
             }
 

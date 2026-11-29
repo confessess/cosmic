@@ -277,12 +277,43 @@ namespace Preview {
             const ImVec2 tl(cx - boxW * 0.5f, bodyOrigin.y + side * 0.155f);
             const ImVec2 br(cx + boxW * 0.5f, bodyOrigin.y + side * 0.96f);
 
-            if (variables::ESP::boxStyle == 0 || variables::ESP::boxStyle == 2) {
+            if (variables::ESP::boxStyle == 0) {
                 dl->AddRect(tl, br, IM_COL32(0, 0, 0, 255), 0.0f, 0, 3.0f);
                 dl->AddRect(tl, br, IM_COL32(255, 255, 255, 255), 0.0f, 0, 1.0f);
             }
-            if (variables::ESP::boxStyle == 1 || variables::ESP::boxStyle == 2) {
+            else if (variables::ESP::boxStyle == 1) {
                 Visuals::DrawCorners(dl, tl, br, IM_COL32(255, 255, 255, 255), 1.0f, true);
+            }
+            else if (variables::ESP::boxStyle == 2) {
+                // the 3d card box has to cover the arm span, which the flat
+                // styles deliberately do not
+                const float h3 = side * 0.79f;
+                const float w3 = side * 0.86f;
+                const float cx3 = bodyOrigin.x + side * 0.5f;
+
+                const ImVec2 t3(cx3 - w3 * 0.5f, bodyOrigin.y + side * 0.145f);
+                const ImVec2 b3(cx3 + w3 * 0.5f, bodyOrigin.y + side * 0.935f);
+
+                const float dx = side * 0.055f;
+                const float dy = side * 0.055f;
+
+                const ImVec2 bt3(t3.x + dx, t3.y - dy);
+                const ImVec2 bb3(b3.x + dx, b3.y - dy);
+
+                dl->AddRect(bt3, bb3, IM_COL32(0, 0, 0, 255), 0.0f, 0, 3.0f);
+                dl->AddRect(bt3, bb3, IM_COL32(255, 255, 255, 255), 0.0f, 0, 1.0f);
+                dl->AddRect(t3, b3, IM_COL32(0, 0, 0, 255), 0.0f, 0, 3.0f);
+                dl->AddRect(t3, b3, IM_COL32(255, 255, 255, 255), 0.0f, 0, 1.0f);
+
+                const ImVec2 link[4][2] = {
+                    { t3, bt3 },{ ImVec2(b3.x, t3.y), ImVec2(bb3.x, bt3.y) },
+                    { ImVec2(t3.x, b3.y), ImVec2(bt3.x, bb3.y) },{ b3, bb3 }
+                };
+
+                for (auto& l : link) {
+                    dl->AddLine(l[0], l[1], IM_COL32(0, 0, 0, 255), 3.0f);
+                    dl->AddLine(l[0], l[1], IM_COL32(255, 255, 255, 255), 1.0f);
+                }
             }
         }
 

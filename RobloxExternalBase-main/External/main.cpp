@@ -5,12 +5,14 @@
 #include <string>
 #include <conio.h>
 #include <windows.h>
+#include <avrt.h>
 #include <thread>
 #include <chrono>
 #include <atomic>
 #include "src/memory/memory.h"
 #include "src/sdk/offsets.h"
 #include "src/sdk/sdk.h"
+#include "src/sdk/w2s.h"
 #include "src/core/cache/cache.h"
 #include "src/core/globals/globals.h"
 #include "src/core/tp_handler/tp_handler.h"
@@ -25,6 +27,8 @@
 #include "src/core/auth.h"
 #include "src/core/config/config.h"
 #include "src/core/config/whitelist.h"
+
+#pragma comment(lib, "avrt.lib")
 
 namespace
 {
@@ -190,6 +194,15 @@ std::int32_t main(int argc, char** argv)
 
 	timeBeginPeriod(1);
 
+	// the render thread is competing with the game's own threads on the same
+	// cores at default priority, which is where most of the jitter came from
+	SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
+	{
+		DWORD mmTask = 0;
+		AvSetMmThreadCharacteristicsW(L"Games", &mmTask);
+	}
+
 	Config::Data cfg;
 	Config::Load(cfg);
 
@@ -272,6 +285,9 @@ std::int32_t main(int argc, char** argv)
 	const double frameBudget = 1.0 / 240.0;
 	auto frameStart = std::chrono::steady_clock::now();
 
+	LARGE_INTEGER qf{};
+	QueryPerformanceFrequency(&qf);
+
 	while (memory->IsConnected() && Globals::running) {
 		if (!isgamerunning(apptitle)) break;
 
@@ -285,9 +301,15 @@ std::int32_t main(int argc, char** argv)
 			continue;
 		}
 
+		LARGE_INTEGER q0{}, q1{}, q2{};
+		QueryPerformanceCounter(&q0);
+
 		overlay.BeginFrame();
 
 		ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+
+		// one camera read for the whole frame, shared by every projection in it
+		W2S::Capture();
 
 		PlayerCache::updateplayers();
 		const auto viewMatrix = Globals::renderEngine.GetViewMat();
@@ -298,15 +320,31 @@ std::int32_t main(int argc, char** argv)
 		Aimbot::RunTrigger(viewMatrix);
 		Test::Run(viewMatrix);
 
+		QueryPerformanceCounter(&q1);
+
 		overlay.RenderMenu();
 
 		overlay.EndFrame();
+
+		QueryPerformanceCounter(&q2);
+
+		const auto ms = [&](const LARGE_INTEGER& a, const LARGE_INTEGER& b) {
+			return static_cast<float>(static_cast<double>(b.QuadPart - a.QuadPart)
+				* 1000.0 / static_cast<double>(qf.QuadPart));
+			};
+
+		Perf::readMs.store(Perf::readMs.load() * 0.9f + ms(q0, q1) * 0.1f);
+		Perf::frameMs.store(Perf::frameMs.load() * 0.9f + ms(q0, q2) * 0.1f);
+		++Perf::frames;
 
 		for (;;) {
 			const double spent = std::chrono::duration<double>(
 				std::chrono::steady_clock::now() - frameStart).count();
 			if (spent >= frameBudget) break;
-			Sleep(0);
+			// sleep the bulk of the wait and spin only the last stretch, so the
+			// loop is not burning a core for the whole interval
+			if (frameBudget - spent > 0.0015) Sleep(1);
+			else Sleep(0);
 		}
 		frameStart = std::chrono::steady_clock::now();
 	}

@@ -79,6 +79,21 @@ namespace PlayerCache {
     // for no gain, and it was most of the frame time.
     inline std::unordered_map<uintptr_t, std::string> nameCache;
 
+    // character / humanoid / root / team are pointer chain walks, and each walk
+    // pulls the whole child list. They only change on respawn or team switch, so
+    // they are resolved on a slow tick and only the position and health are read
+    // live. A dead position forces an immediate re-resolve.
+    struct Resolve {
+        uintptr_t character = 0;
+        uintptr_t humanoid = 0;
+        uintptr_t root = 0;
+        uintptr_t team = 0;
+        uint64_t at = 0;
+    };
+
+    inline std::unordered_map<uintptr_t, Resolve> resolveCache;
+    inline constexpr uint64_t kResolveMs = 250;
+
     inline std::string NameOf(RBX::RbxInstance plr) {
         auto it = nameCache.find(plr.Addr);
         if (it != nameCache.end()) return it->second;
@@ -125,6 +140,7 @@ namespace PlayerCache {
         if (Globals::players.Addr == 0 || Globals::localPlayer.Addr == 0) {
             players.clear();
             nameCache.clear();
+            resolveCache.clear();
             return;
         }
 
@@ -137,6 +153,8 @@ namespace PlayerCache {
             Globals::localPlayer.Addr + Offsets::Player::Team
         );
 
+        const uint64_t now = GetTickCount64();
+
         std::vector<CachedPlayer> updatedPlayers;
         updatedPlayers.reserve(playerList.size());
 
@@ -144,48 +162,64 @@ namespace PlayerCache {
             if (plr.Addr == Globals::localPlayer.Addr)
                 continue;
 
-            auto character = ResolveCharacter(plr);
-            if (character.Addr == 0) { ++stats.noModel; continue; }
+            Resolve& r = resolveCache[plr.Addr];
 
-            auto humanoid = FindHumanoid(character);
+            if (r.character == 0 || now - r.at >= kResolveMs) {
+                r.character = ResolveCharacter(plr).Addr;
+
+                if (r.character != 0) {
+                    RBX::RbxInstance character(r.character);
+                    r.humanoid = FindHumanoid(character).Addr;
+                    r.root = FindRootPart(character, RBX::RbxInstance(r.humanoid)).Addr;
+                }
+                else {
+                    r.humanoid = 0;
+                    r.root = 0;
+                }
+
+                r.team = memory->read<uintptr_t>(plr.Addr + Offsets::Player::Team);
+                r.at = now;
+            }
+
+            if (r.character == 0) { ++stats.noModel; continue; }
+            if (r.root == 0) { ++stats.noRoot; continue; }
 
             float health = 100.0f;
             float maxHealth = 100.0f;
 
-            if (humanoid.Addr != 0) {
-                health = memory->read<float>(humanoid.Addr + Offsets::Humanoid::Health);
-                maxHealth = memory->read<float>(humanoid.Addr + Offsets::Humanoid::MaxHealth);
+            if (r.humanoid != 0) {
+                health = memory->read<float>(r.humanoid + Offsets::Humanoid::Health);
+                maxHealth = memory->read<float>(r.humanoid + Offsets::Humanoid::MaxHealth);
             }
 
             if (variables::ESP::deadCheck && health <= 0) { ++stats.dead; continue; }
 
-            auto rootPart = FindRootPart(character, humanoid);
-            if (rootPart.Addr == 0) { ++stats.noRoot; continue; }
-
-            uintptr_t teamAddr = memory->read<uintptr_t>(
-                plr.Addr + Offsets::Player::Team
-            );
-
             if (
                 variables::teamCheck &&
-                teamAddr != 0 &&
-                teamAddr == localPlayerTeam
+                r.team != 0 &&
+                r.team == localPlayerTeam
                 ) {
                 ++stats.team;
+                continue;
+            }
+
+            const auto pos = RBX::RbxInstance(r.root).GetPos();
+            if (!std::isfinite(pos.X) || !std::isfinite(pos.Y) || !std::isfinite(pos.Z)) {
+                // stale part after a respawn. force the chain again next pass
+                r.at = 0;
+                ++stats.noRoot;
                 continue;
             }
 
             CachedPlayer cachedPlayer{};
 
             cachedPlayer.playerAddr = plr.Addr;
-            cachedPlayer.characterAddr = character.Addr;
-            cachedPlayer.humanoidAddr = humanoid.Addr;
-            cachedPlayer.rootPartAddr = rootPart.Addr;
-            cachedPlayer.teamAddr = teamAddr;
+            cachedPlayer.characterAddr = r.character;
+            cachedPlayer.humanoidAddr = r.humanoid;
+            cachedPlayer.rootPartAddr = r.root;
+            cachedPlayer.teamAddr = r.team;
 
             cachedPlayer.name = NameOf(plr);
-
-            const auto pos = rootPart.GetPos();
             cachedPlayer.position = pos;
 
             if (hasLocalPos) {
@@ -216,6 +250,15 @@ namespace PlayerCache {
                 if (u.playerAddr == it->first) { still = true; break; }
             }
             if (!still) it = nameCache.erase(it);
+            else ++it;
+        }
+
+        for (auto it = resolveCache.begin(); it != resolveCache.end();) {
+            bool still = false;
+            for (auto& u : players) {
+                if (u.playerAddr == it->first) { still = true; break; }
+            }
+            if (!still) it = resolveCache.erase(it);
             else ++it;
         }
     }

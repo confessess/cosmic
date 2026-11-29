@@ -798,7 +798,7 @@ public:
                     if (ImGui::Checkbox("Enable ESP", &variables::ESP::enabled)) Config::SyncMask();
                     if (ImGui::Checkbox("Boxes", &variables::ESP::boxes)) Config::SyncMask();
                     if (variables::ESP::boxes) {
-                        const char* styles[] = { "Outline", "Corners", "Both" };
+                        const char* styles[] = { "Outline", "Corners", "3D boxes" };
                         ImGui::SetNextItemWidth(-1);
                         if (ImGui::Combo("##boxstyle", &variables::ESP::boxStyle, styles, 3)) Config::SyncMask();
                     }
@@ -892,6 +892,9 @@ public:
                     ImGui::TextDisabled("key %d  fov %.0f  smooth %s %.1f",
                         variables::Aimbot::aimbotKey, variables::Aimbot::fovRadius,
                         Aimbot::smoothingOn ? "on" : "off", variables::Aimbot::smoothing);
+                    ImGui::TextDisabled("read %.2f ms  frame %.2f ms  #%llu",
+                        Perf::readMs.load(), Perf::frameMs.load(),
+                        static_cast<unsigned long long>(Perf::frames.load()));
 
                     ImGui::TableNextColumn();
                     if (variables::Exploits::animation_changer) {
