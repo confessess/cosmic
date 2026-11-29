@@ -266,27 +266,30 @@ namespace Visuals {
 
         for (int idx : bound) {
             const PartSample& s = frame.s[idx];
-            if (!s.ok || s.prim == 0) continue;
-
-            const RBX::Vec3 size = memory->read<RBX::Vec3>(s.prim + Offsets::Primitive::Size);
-            if (!std::isfinite(size.X) || !std::isfinite(size.Y) || !std::isfinite(size.Z)) continue;
-
-            const float rad = 0.5f * (std::max)(size.X, (std::max)(size.Y, size.Z));
+            if (!s.ok) continue;
 
             const float dx = s.pos.X - rootPos.X;
             const float dz = s.pos.Z - rootPos.Z;
 
-            const float alongR = std::fabs(dx * right.X + dz * right.Z) + rad;
-            const float alongL = std::fabs(dx * look.X + dz * look.Z) + rad;
+            // the limb positions already carry the span, so nothing here depends
+            // on a size read succeeding. a readable size can only widen it
+            float pad = 0.5f;
+            if (s.prim != 0) {
+                const RBX::Vec3 size = memory->read<RBX::Vec3>(s.prim + Offsets::Primitive::Size);
+                if (std::isfinite(size.X) && std::isfinite(size.Z))
+                    pad = (std::max)(pad, 0.5f * (std::max)(size.X, size.Z));
+            }
+
+            const float alongR = std::fabs(dx * right.X + dz * right.Z) + pad;
 
             if (alongR > halfW) halfW = alongR;
-            if (alongL > halfD) halfD = alongL;
         }
 
         // bounds scale with the body, so a scaled avatar gets a proportionally
         // wider box instead of hitting a fixed ceiling below its own arms
-        halfW = std::clamp(halfW, halfH * 0.34f, halfH * 1.15f);
-        halfD = std::clamp(halfD, halfH * 0.22f, halfH * 0.95f);
+        halfW = std::clamp(halfW, halfH * 0.52f, halfH * 1.40f);
+        // depth follows the width, so the box stays a body shape instead of a cube
+        halfD = halfW * 0.50f;
 
         RBX::Vec3 corner[8];
         for (int i = 0; i < 8; ++i) {
@@ -617,8 +620,7 @@ namespace Visuals {
             float height = bottomScreen.Y - topScreen.Y;
             if (!std::isfinite(height) || height <= 1.0f) continue;
 
-            float width = height * 0.55f;
-            if (width > height) width = height;
+            float width = height * 0.70f;
 
             const float minX = topScreen.X - width / 2.0f;
             const float minY = topScreen.Y;

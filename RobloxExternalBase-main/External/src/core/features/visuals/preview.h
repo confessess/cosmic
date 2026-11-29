@@ -294,8 +294,8 @@ namespace Preview {
                 const ImVec2 t3(cx3 - w3 * 0.5f, bodyOrigin.y + side * 0.145f);
                 const ImVec2 b3(cx3 + w3 * 0.5f, bodyOrigin.y + side * 0.935f);
 
-                const float dx = side * 0.055f;
-                const float dy = side * 0.055f;
+                const float dx = side * 0.030f;
+                const float dy = side * 0.030f;
 
                 const ImVec2 bt3(t3.x + dx, t3.y - dy);
                 const ImVec2 bb3(b3.x + dx, b3.y - dy);
