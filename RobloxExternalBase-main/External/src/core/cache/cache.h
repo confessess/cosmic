@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include <utility>
+#include <unordered_map>
 #include <cmath>
 
 namespace PlayerCache {
@@ -73,6 +74,21 @@ namespace PlayerCache {
     inline uintptr_t localPlayerTeam = 0;
     inline Stats stats;
 
+    // names change about once a match, so they are read once per address and then
+    // reused. reading them every frame was a string syscall per player per frame
+    // for no gain, and it was most of the frame time.
+    inline std::unordered_map<uintptr_t, std::string> nameCache;
+
+    inline std::string NameOf(RBX::RbxInstance plr) {
+        auto it = nameCache.find(plr.Addr);
+        if (it != nameCache.end()) return it->second;
+
+        std::string n = memory->read_string(plr.Addr + Offsets::Player::DisplayName);
+        if (n.empty()) n = plr.GetName();
+        if (!n.empty()) nameCache.emplace(plr.Addr, n);
+        return n;
+    }
+
     inline void ResolveLocalPos() {
         localSource = "none";
         hasLocalPos = false;
@@ -108,6 +124,7 @@ namespace PlayerCache {
 
         if (Globals::players.Addr == 0 || Globals::localPlayer.Addr == 0) {
             players.clear();
+            nameCache.clear();
             return;
         }
 
@@ -166,8 +183,7 @@ namespace PlayerCache {
             cachedPlayer.rootPartAddr = rootPart.Addr;
             cachedPlayer.teamAddr = teamAddr;
 
-            cachedPlayer.name = memory->read_string(plr.Addr + Offsets::Player::DisplayName);
-            if (cachedPlayer.name.empty()) cachedPlayer.name = plr.GetName();
+            cachedPlayer.name = NameOf(plr);
 
             const auto pos = rootPart.GetPos();
             cachedPlayer.position = pos;
@@ -192,6 +208,16 @@ namespace PlayerCache {
         }
 
         players = std::move(updatedPlayers);
+
+        // drop names for anyone who left, so the map can't grow forever
+        for (auto it = nameCache.begin(); it != nameCache.end();) {
+            bool still = false;
+            for (auto& u : players) {
+                if (u.playerAddr == it->first) { still = true; break; }
+            }
+            if (!still) it = nameCache.erase(it);
+            else ++it;
+        }
     }
 
 }

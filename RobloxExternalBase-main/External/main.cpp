@@ -188,6 +188,8 @@ std::int32_t main(int argc, char** argv)
 		SetProcessDPIAware();
 	}
 
+	timeBeginPeriod(1);
+
 	Config::Data cfg;
 	Config::Load(cfg);
 
@@ -267,7 +269,9 @@ std::int32_t main(int argc, char** argv)
 	std::thread localThread(thread);
 	std::thread animThread(animation_changer);
 
-	const double frameBudget = 1.0 / 120.0;
+	// 240 instead of 120: above any common panel refresh, so the overlay always
+	// has a newer frame than the game rather than every other one
+	const double frameBudget = 1.0 / 240.0;
 	auto frameStart = std::chrono::steady_clock::now();
 
 	while (memory->IsConnected() && Globals::running) {
@@ -307,13 +311,14 @@ std::int32_t main(int argc, char** argv)
 			const double spent = std::chrono::duration<double>(
 				std::chrono::steady_clock::now() - frameStart).count();
 			if (spent >= frameBudget) break;
-			Sleep(1);
+			Sleep(0);
 		}
 		frameStart = std::chrono::steady_clock::now();
 	}
 
 	Globals::running = false;
 	Aimbot::Stop();
+	timeEndPeriod(1);
 	if (tpThread.joinable()) tpThread.join();
 	if (localThread.joinable()) localThread.join();
 	if (animThread.joinable()) animThread.detach();

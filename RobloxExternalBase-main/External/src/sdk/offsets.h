@@ -85,7 +85,7 @@ namespace Offsets {
 
     namespace Camera {
         inline uintptr_t CameraSubject = 0xc8;
-        inline uintptr_t CameraType = 0x138;
+        inline uintptr_t CameraType = 0x120;
         inline uintptr_t FieldOfView = 0x140;
         inline uintptr_t ImagePlaneDepth = 0x2d4;
         inline uintptr_t Position = 0xfc;

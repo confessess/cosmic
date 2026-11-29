@@ -8,9 +8,9 @@
 #include "../../../sdk/sdk.h"
 #include <windows.h>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <atomic>
-#include <thread>
 
 #pragma comment(lib, "winmm.lib")
 
@@ -32,6 +32,24 @@ namespace Aimbot {
     inline float predictionMs = 0.0f;
     inline int predictionCurve = 0;
 
+    // the game's MouseSensitivity, used to derive the relative gain in first
+    // person. wire this to a slider, or to the real float in MouseService once
+    // you have the offset. 0.7 is Roblox's default.
+    inline float gameSensitivity = 0.7f;
+
+    // keep the engine out of the camera. on: no jitter, because nothing is
+    // applying rotation underneath the write
+    inline bool useScriptable = true;
+
+    // 0x138 behaves like a damping term on some builds and not others. if the
+    // camera misbehaves with scriptable on, try this off
+    inline bool zeroDamp = true;
+
+    // pixels. positive y aims lower. the per-stud term covers an offset that grows
+    // with range, which is an angular error, not a fixed one
+    inline float mouseYBias = 0.0f;
+    inline float mouseYBiasPerStud = 0.0f;
+
     // debug
     inline int   dbgState = 0;
     inline float dbgDx = 0.0f;
@@ -39,26 +57,67 @@ namespace Aimbot {
     inline float dbgDist = 0.0f;
     inline int   dbgCandidates = 0;
     inline int   dbgSteps = 0;
+    inline float dbgGain = 1.0f;
+    inline bool  dbgLocked = false;
 
-    inline float accX = 0.0f;
-    inline float accY = 0.0f;
+    inline float g_frameDt = 1.0f / 60.0f;
+
+    inline std::atomic<float> accX{ 0.0f };
+    inline std::atomic<float> accY{ 0.0f };
 
     inline bool accelOff = false;
     inline bool haveOrigAccel = false;
     inline int origAccel[3] = { 1, 6, 10 };
 
-    inline std::atomic<bool> g_run{ false };
+    inline std::atomic<bool> g_started{ false };
+
+    inline float FovRadius() { return (std::max)(variables::Aimbot::fovRadius, 1.0f); }
 
     struct Track {
         RBX::Vec3 pos{};
-        ULONGLONG t = 0;
+        LONGLONG t = 0;
         bool valid = false;
     };
 
     inline Track g_track;
     inline RBX::Vec3 g_vel{};
 
+    inline LONGLONG QpcNow()
+    {
+        LARGE_INTEGER c{};
+        QueryPerformanceCounter(&c);
+        return c.QuadPart;
+    }
+
+    inline double QpcFreq()
+    {
+        static const double f = [] {
+            LARGE_INTEGER q{};
+            QueryPerformanceFrequency(&q);
+            return static_cast<double>(q.QuadPart);
+            }();
+        return f;
+    }
+
     inline bool Instant() { return !smoothingOn || variables::Aimbot::smoothing <= 0.0f; }
+
+    // 0.96 at zero smoothness. never 1.0: snapping to a lookAt every frame puts the
+    // head bob and camera position noise back on screen as motion, which is what the
+    // last few percent of alpha absorbs
+    inline float CamAlpha()
+    {
+        if (!smoothingOn) return 1.0f;
+        const float s = std::clamp(variables::Aimbot::smoothing, 0.0f, 20.0f) / 20.0f;
+        return std::clamp(0.94f * powf(1.0f - s, 2.0f) + 0.02f, 0.02f, 1.0f);
+    }
+
+    inline float TickGain(float dt)
+    {
+        if (Instant()) return 1.0f;
+        const float s = std::clamp(variables::Aimbot::smoothing, 1.0f, 20.0f) / 20.0f;
+        const float base = std::clamp(0.94f * powf(1.0f - s, 2.0f) + 0.02f, 0.02f, 1.0f);
+        return (base >= 0.999f) ? 1.0f : std::clamp(1.0f - powf(1.0f - base, dt * 60.0f), 0.02f, 1.0f);
+    }
 
     inline const char* CurveName(int i)
     {
@@ -99,17 +158,24 @@ namespace Aimbot {
         accelOff = false;
     }
 
+    // relative, for a locked cursor. the game recentres the cursor every frame so
+    // an absolute position is overwritten
     inline void MoveMouse(float x, float y)
     {
-        accX += x;
-        accY += y;
+        const float ax = accX.load(std::memory_order_relaxed) + x;
+        const float ay = accY.load(std::memory_order_relaxed) + y;
 
-        const LONG mx = static_cast<LONG>(accX);
-        const LONG my = static_cast<LONG>(accY);
-        if (mx == 0 && my == 0) return;
+        const LONG mx = static_cast<LONG>(ax);
+        const LONG my = static_cast<LONG>(ay);
 
-        accX -= static_cast<float>(mx);
-        accY -= static_cast<float>(my);
+        if (mx == 0 && my == 0) {
+            accX.store(ax, std::memory_order_relaxed);
+            accY.store(ay, std::memory_order_relaxed);
+            return;
+        }
+
+        accX.store(ax - static_cast<float>(mx), std::memory_order_relaxed);
+        accY.store(ay - static_cast<float>(my), std::memory_order_relaxed);
 
         INPUT input = { 0 };
         input.type = INPUT_MOUSE;
@@ -130,26 +196,29 @@ namespace Aimbot {
     }
 
     // ---- camera output ---------------------------------------------------
-    // the camera path owns its own rotation. it is seeded once from the real
-    // camera on press and then converged with a time-based exponential, so the
-    // game's controller cannot pull it backwards and the speed is frame rate
-    // independent. writing from the live matrix every frame is what made the
-    // first attempt feel mushy.
     struct Quat { float w, x, y, z; };
 
     struct CamState {
         bool active = false;
         Quat cur{ 1.0f, 0.0f, 0.0f, 0.0f };
         LONGLONG last = 0;
+        LONGLONG lastWrite = 0;
+        RBX::Mat4 lastVm{};
+        rbx::matrix3_t lastOut{};
+        bool haveVm = false;
     };
 
     inline CamState cam;
     inline int savedCamType = -1;
+    inline float savedCamDamp = 0.0f;
 
     inline void ReleaseCam()
     {
         cam.active = false;
         cam.last = 0;
+        cam.lastWrite = 0;
+        cam.haveVm = false;
+        memset(&cam.lastOut, 0, sizeof(cam.lastOut));
     }
 
     inline Quat QNorm(Quat q)
@@ -160,7 +229,7 @@ namespace Aimbot {
         return Quat{ q.w * k, q.x * k, q.y * k, q.z * k };
     }
 
-    // column-major in: m[0..2] right, m[3..5] up, m[6..8] back
+    // array in: m[0..2] right, m[3..5] up, m[6..8] back
     inline Quat QFromMat(const float* m)
     {
         const float m00 = m[0], m01 = m[3], m02 = m[6];
@@ -233,7 +302,6 @@ namespace Aimbot {
             a.y * ka + b.y * kb, a.z * ka + b.z * kb });
     }
 
-    // back = -dir, right = up_world x back, up = back x right
     inline bool QBasis(const RBX::Vec3& dir, Quat& out)
     {
         const RBX::Vec3 back{ -dir.X, -dir.Y, -dir.Z };
@@ -265,20 +333,38 @@ namespace Aimbot {
         return true;
     }
 
-    // 6 = Scriptable. stops the camera controller overwriting our rotation.
-    // re-asserted every frame because plenty of games set CameraType back to
-    // Custom on their own schedule.
+    inline bool MatOk(const rbx::matrix3_t& m)
+    {
+        for (int i = 0; i < 3; ++i) {
+            const float* r = m.data + i * 3;
+            const float l = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+            if (!(l > 0.9f && l < 1.1f)) return false;
+        }
+        return true;
+    }
+
     inline void HoldCameraType(bool on)
     {
         if (Globals::camera.Addr == 0) return;
-        const uintptr_t a = Globals::camera.Addr + Offsets::Camera::CameraType;
+
+        const uintptr_t typeAddr = Globals::camera.Addr + Offsets::Camera::CameraType;
+        const uintptr_t dampAddr = Globals::camera.Addr + 0x138;
 
         if (on) {
-            if (savedCamType < 0) savedCamType = memory->read<int>(a);
-            if (memory->read<int>(a) != 6) memory->write<int>(a, 6);
+            const int cur = memory->read<int>(typeAddr);
+            if (cur < 0 || cur > 15) return;
+
+            if (savedCamType < 0) {
+                savedCamType = cur;
+                savedCamDamp = memory->read<float>(dampAddr);
+            }
+
+            if (cur != 6) memory->write<int>(typeAddr, 6);
+            if (zeroDamp && savedCamDamp != 0.0f) memory->write<float>(dampAddr, 0.0f);
         }
         else if (savedCamType >= 0) {
-            if (memory->read<int>(a) == 6) memory->write<int>(a, savedCamType);
+            if (memory->read<int>(typeAddr) == 6) memory->write<int>(typeAddr, savedCamType);
+            memory->write<float>(dampAddr, savedCamDamp);
             savedCamType = -1;
         }
     }
@@ -295,7 +381,7 @@ namespace Aimbot {
         RBX::Vec3 pos = part.GetPos();
         UpdateTrack(pos);
 
-        const float lead = (std::min)(LeadTime(pos), 0.06f);
+        const float lead = (std::min)(LeadTime(pos), 0.08f);
         if (lead > 0.0f) {
             pos.X += g_vel.X * lead;
             pos.Y += g_vel.Y * lead;
@@ -306,6 +392,10 @@ namespace Aimbot {
         return true;
     }
 
+    // rotation only, always slerped from our own last written orientation. reading
+    // it back means resolving a transposed matrix every frame, and the two candidate
+    // conventions are ~90 degrees apart, so once the engine has moved the camera the
+    // pick becomes a coin flip and the slerp travels the wrong way round.
     inline void RunCameraAim()
     {
         if (Globals::camera.Addr == 0) { ReleaseCam(); return; }
@@ -314,36 +404,28 @@ namespace Aimbot {
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&freq);
 
-        // seed once from the real camera, then own the rotation
-        if (!cam.active) {
-            const rbx::matrix3_t cur = memory->read<rbx::matrix3_t>(Globals::camera.Addr + Offsets::Camera::Rotation);
-            cam.cur = QFromMat(cur.data);
-            cam.active = true;
-            cam.last = now.QuadPart;
-            dbgState = 5;
+        if (!cam.active) { dbgState = 5; return; }
+
+        if (cam.last == 0) { cam.last = now.QuadPart; dbgState = 5; return; }
+
+        // one write per rendered frame. a 36 byte write is not atomic, so a frame
+        // that reads it half applied gets a non-orthonormal matrix and the renderer
+        // draws a sliver. writing several times a frame multiplies the odds.
+        const RBX::Mat4 vm = Globals::renderEngine.GetViewMat();
+        if (now.QuadPart - cam.lastWrite < freq.QuadPart / 200) { dbgState = 10; return; }
+        if (cam.haveVm &&
+            memcmp(&vm, &cam.lastVm, sizeof(RBX::Mat4)) == 0 &&
+            now.QuadPart - cam.lastWrite < freq.QuadPart / 30) {
+            dbgState = 10;
             return;
         }
+        cam.lastVm = vm;
+        cam.haveVm = true;
 
         float dt = static_cast<float>(now.QuadPart - cam.last) / static_cast<float>(freq.QuadPart);
         cam.last = now.QuadPart;
         dt = std::clamp(dt, 0.0005f, 0.1f);
-
-        // our own writes are what should be in memory. if it reads back far from
-        // where we put it, something else moved the camera, so follow it
-        {
-            const rbx::matrix3_t live = memory->read<rbx::matrix3_t>(Globals::camera.Addr + Offsets::Camera::Rotation);
-
-            const Quat seen = QFromMat(live.data);
-            const float dot = fabsf(seen.w * cam.cur.w + seen.x * cam.cur.x +
-                seen.y * cam.cur.y + seen.z * cam.cur.z);
-
-            if (dot < 0.6f) {
-                cam.cur = seen;
-                cam.last = now.QuadPart;
-                dbgState = 9;
-                return;
-            }
-        }
+        g_frameDt = dt;
 
         RBX::Vec3 target{};
         if (!TargetWorldPos(lockedCharAddr, lockedRootAddr, target)) { dbgState = 6; return; }
@@ -358,21 +440,30 @@ namespace Aimbot {
         Quat want{};
         QBasis(dir, want);
 
-        // smoothing slider 0..20 maps to a 0..0.2s time constant. 0 is a hard snap.
-        float alpha = 1.0f;
-        if (smoothingOn && variables::Aimbot::smoothing > 0.0f) {
-            const float tau = std::clamp(variables::Aimbot::smoothing / 20.0f, 0.0f, 1.0f) * 0.20f;
-            alpha = tau <= 0.0001f ? 1.0f : 1.0f - expf(-dt / tau);
-        }
+        const float base = CamAlpha();
+        const float alpha = (base >= 0.999f) ? 1.0f : std::clamp(1.0f - powf(1.0f - base, dt * 60.0f), 0.02f, 1.0f);
         cam.cur = QSlerp(cam.cur, want, alpha);
 
-        // one 36 byte write, not nine 4 byte writes. a matrix caught halfway
-        // through by the game thread is not orthonormal and sends the camera
-        // somewhere random.
         rbx::matrix3_t out{};
         QToMat(cam.cur, out.data);
-        memory->write<rbx::matrix3_t>(Globals::camera.Addr + Offsets::Camera::Rotation, out);
 
+        // the stored matrix is the transpose of the basis
+        {
+            rbx::matrix3_t t{};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    t.data[r * 3 + c] = out.data[c * 3 + r];
+            out = t;
+        }
+
+        if (!MatOk(out)) { dbgState = 13; return; }
+
+        // nothing moved, so writing again is pure tearing risk for no gain
+        if (memcmp(&out, &cam.lastOut, sizeof(out)) == 0) { dbgState = 7; return; }
+        cam.lastOut = out;
+
+        memory->write<rbx::matrix3_t>(Globals::camera.Addr + Offsets::Camera::Rotation, out);
+        cam.lastWrite = now.QuadPart;
         dbgState = 8;
     }
 
@@ -381,8 +472,8 @@ namespace Aimbot {
         lockedPlayerAddr = 0;
         lockedCharAddr = 0;
         lockedRootAddr = 0;
-        accX = 0.0f;
-        accY = 0.0f;
+        accX.store(0.0f, std::memory_order_relaxed);
+        accY.store(0.0f, std::memory_order_relaxed);
         g_track.valid = false;
         g_vel = RBX::Vec3{};
     }
@@ -390,7 +481,6 @@ namespace Aimbot {
     inline void Release()
     {
         ClearLock();
-        RestoreAccel();
         ReleaseCam();
     }
 
@@ -407,19 +497,6 @@ namespace Aimbot {
         return (GetAsyncKeyState(k) & 0x8000) != 0;
     }
 
-    inline bool StillCached(uintptr_t playerAddr)
-    {
-        if (playerAddr == 0) return false;
-        for (auto& plr : PlayerCache::players) {
-            if (!plr.isValid) continue;
-            if (plr.playerAddr == playerAddr) return true;
-        }
-        return false;
-    }
-
-    // render thread only: validates the lock against the cache and re-points it at
-    // the current character, so a respawn or a streamed-in model can't leave the
-    // worker projecting a dead address
     inline bool RefreshLock()
     {
         if (lockedPlayerAddr == 0) return false;
@@ -470,7 +547,6 @@ namespace Aimbot {
         return false;
     }
 
-    // 0 head, 1 root, 2 whichever is closer to us
     inline RBX::RbxInstance PickPart(RBX::RbxInstance character, uintptr_t rootAddr)
     {
         if (variables::Aimbot::aimTarget == 0) return character.FindChild("Head");
@@ -494,7 +570,7 @@ namespace Aimbot {
 
     inline void UpdateTrack(RBX::Vec3 pos)
     {
-        const ULONGLONG now = GetTickCount64();
+        const LONGLONG now = QpcNow();
 
         if (!g_track.valid) {
             g_track.pos = pos;
@@ -503,8 +579,8 @@ namespace Aimbot {
             return;
         }
 
-        const float dt = static_cast<float>(now - g_track.t) / 1000.0f;
-        if (dt < 0.0015f) return;
+        const float dt = static_cast<float>(static_cast<double>(now - g_track.t) / QpcFreq());
+        if (dt < 0.0005f) return;
 
         if (dt > 0.2f) {
             g_track.pos = pos;
@@ -524,16 +600,19 @@ namespace Aimbot {
             vz *= k;
         }
 
-        g_vel = RBX::Vec3{ vx, vy, vz };
+        const float a = 0.4f;
+        g_vel.X += (vx - g_vel.X) * a;
+        g_vel.Y += (vy - g_vel.Y) * a;
+        g_vel.Z += (vz - g_vel.Z) * a;
 
         g_track.pos = pos;
         g_track.t = now;
     }
 
-    // seconds of lead, shaped by the curve and scaled down up close
+    // zero unless prediction is on, so a static target gets no permanent offset
     inline float LeadTime(RBX::Vec3 pos)
     {
-        if (!prediction || predictionMs <= 0.0f) return Instant() ? 0.0f : Visuals::espLeadMs / 1000.0f;
+        if (!prediction || predictionMs <= 0.0f) return 0.0f;
 
         float d = 0.5f;
         RBX::Vec3 me{};
@@ -564,10 +643,8 @@ namespace Aimbot {
         return Project(part.GetPos(), viewMatrix, screenW, screenH, out);
     }
 
-    // addresses are passed in rather than read from the globals, so the render
-    // thread can clear or repoint the lock mid-tick without the worker noticing
     inline bool ProjectLocked(uintptr_t charAddr, uintptr_t rootAddr,
-        const RBX::Mat4& viewMatrix, float screenW, float screenH, RBX::Vec2& out)
+        const RBX::Mat4& viewMatrix, float screenW, float screenH, RBX::Vec2& out, float* distOut = nullptr)
     {
         RBX::RbxInstance part = PickPart(RBX::RbxInstance(charAddr), rootAddr);
         if (part.Addr == 0) return false;
@@ -575,7 +652,14 @@ namespace Aimbot {
         RBX::Vec3 pos = part.GetPos();
         UpdateTrack(pos);
 
-        const float lead = (std::min)(LeadTime(pos), 0.06f);
+        if (distOut) {
+            RBX::Vec3 me{};
+            *distOut = LocalPos(me)
+                ? sqrtf((pos.X - me.X) * (pos.X - me.X) + (pos.Y - me.Y) * (pos.Y - me.Y) + (pos.Z - me.Z) * (pos.Z - me.Z))
+                : 0.0f;
+        }
+
+        const float lead = (std::min)(LeadTime(pos), 0.08f);
         if (lead > 0.0f) {
             pos.X += g_vel.X * lead;
             pos.Y += g_vel.Y * lead;
@@ -585,177 +669,193 @@ namespace Aimbot {
         return Project(pos, viewMatrix, screenW, screenH, out);
     }
 
-    inline void Worker()
+    // a locked cursor sits at the viewport centre and is recentred by the game each
+    // frame, so relative movement is the only thing that survives. a free cursor can
+    // be placed absolutely, which is lossless
+    inline bool CursorLocked(HWND game)
     {
+        RECT rc{};
+        if (!GetClientRect(game, &rc)) return false;
+
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
+        if (w <= 0 || h <= 0) return false;
+
+        POINT c;
+        GetCursorPos(&c);
+        ScreenToClient(game, &c);
+
+        return c.x == w / 2 && std::abs(c.y - h / 2) <= 25;
+    }
+
+    // render thread, once per frame, from the frame's own view matrix
+    inline void MouseAim(const RBX::Mat4& viewMatrix)
+    {
+        static RBX::Mat4 lastVm{};
+        static LONGLONG lastT = 0;
+        static uintptr_t lastChar = 0;
+        static bool tracking = false;
+
+        LARGE_INTEGER now{}, freq{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+
+        if (memcmp(&viewMatrix, &lastVm, sizeof(RBX::Mat4)) == 0 &&
+            now.QuadPart - lastT < freq.QuadPart / 125) {
+            return;
+        }
+
+        if (lockedCharAddr != lastChar) {
+            lastChar = lockedCharAddr;
+            tracking = false;
+            lastT = 0;
+            accX.store(0.0f, std::memory_order_relaxed);
+            accY.store(0.0f, std::memory_order_relaxed);
+        }
+
+        float dt = (lastT != 0)
+            ? static_cast<float>(now.QuadPart - lastT) / static_cast<float>(freq.QuadPart)
+            : g_frameDt;
+        dt = std::clamp(dt, 0.001f, 0.05f);
+        g_frameDt = dt;
+
+        lastVm = viewMatrix;
+        lastT = now.QuadPart;
+
+        HWND game = FindWindowW(nullptr, L"Roblox");
+        if (!game) return;
+        if (GetForegroundWindow() != game) return;
+
+        const bool locked = CursorLocked(game);
+        dbgLocked = locked;
+
         const float screenW = static_cast<float>(GetSystemMetrics(SM_CXSCREEN));
         const float screenH = static_cast<float>(GetSystemMetrics(SM_CYSCREEN));
+
+        POINT cur;
+        GetCursorPos(&cur);
+
+        float dist = 0.0f;
+        RBX::Vec2 sp{};
+        if (!ProjectLocked(lockedCharAddr, lockedRootAddr, viewMatrix, screenW, screenH, sp, &dist)) { dbgState = 12; return; }
+        if (!std::isfinite(sp.X) || !std::isfinite(sp.Y)) { dbgState = 11; return; }
+
+        sp.Y += mouseYBias + mouseYBiasPerStud * dist;
+
+        float sx = sp.X - static_cast<float>(cur.x);
+        float sy = sp.Y - static_cast<float>(cur.y);
+
+        dbgDx = sx;
+        dbgDy = sy;
+
+        float mag = sqrtf(sx * sx + sy * sy);
+
+        const float dead = locked ? (tracking ? 1.5f : 2.5f) : (tracking ? 0.9f : 1.6f);
+        if (mag < dead) { dbgState = 7; return; }
+        tracking = true;
+
         const float packetLimit = (std::max)(screenW, screenH) * 0.95f;
-        const float chunk = 120.0f;
+        if (mag > packetLimit) {
+            const float k = packetLimit / mag;
+            sx *= k;
+            sy *= k;
+            mag = packetLimit;
+        }
 
-        // share of the remaining distance spent per packet. the camera only
-        // applies a delta on its next frame, so spending the whole distance
-        // every millisecond outruns it and the surplus comes straight back as
-        // shake. the cursor accumulates the sends, so half per packet still
-        // closes the whole distance inside a single frame.
-        const float gain = 0.5f;
+        if (locked) {
+            // relative. one count is not one pixel, so the gain comes off the game's
+            // sensitivity instead of being assumed
+            const float gain = 0.5f / (std::clamp(gameSensitivity, 0.05f, 10.0f) + 0.2f);
+            dbgGain = gain;
 
-        LARGE_INTEGER freq{};
-        QueryPerformanceFrequency(&freq);
-        const LONGLONG interval = freq.QuadPart / 1000;
-        LONGLONG last = 0;
-
-        float virtX = 0.0f;
-        float virtY = 0.0f;
-        bool virtValid = false;
-        POINT lastReal{ -32768, -32768 };
-        ULONGLONG lastChange = 0;
-        uintptr_t lastChar = 0;
-
-        while (g_run.load()) {
-            if (!variables::Aimbot::enabled || !Instant()) { virtValid = false; Sleep(2); continue; }
-
-            // camera mode is driven from the render thread, not here
-            if (variables::Aimbot::aimMethod != 0) { virtValid = false; Sleep(2); continue; }
-
-            // the cache belongs to the render thread, so the lock addresses are
-            // read here but never validated against the vector
-            const uintptr_t chAddr = lockedCharAddr;
-            const uintptr_t rtAddr = lockedRootAddr;
-
-            if (chAddr == 0) { virtValid = false; lastChar = 0; Sleep(1); continue; }
-
-            // a fresh lock fires straight away instead of waiting out the gate
-            if (chAddr != lastChar) { virtValid = false; lastChar = chAddr; last = 0; }
-
-            if (!KeyDown()) { virtValid = false; Sleep(1); continue; }
-
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            if (now.QuadPart - last < interval) { Sleep(0); continue; }
-
-            HWND game = FindWindowW(nullptr, L"Roblox");
-            if (!game) { virtValid = false; Sleep(1); continue; }
-
-            // roblox only takes the input while it is the focused window
-            if (GetForegroundWindow() != game) { virtValid = false; Sleep(2); continue; }
-
-            const RBX::Mat4 vm = Globals::renderEngine.GetViewMat();
-
-            POINT cur;
-            GetCursorPos(&cur);
-            ScreenToClient(game, &cur);
-
-            const ULONGLONG tick = GetTickCount64();
-
-            // the cursor lags our own SendInput, but it is also the only proof the
-            // game accepted the movement. follow it whenever it actually changes;
-            // only fall back to the last known spot once it has stalled.
-            if (cur.x != lastReal.x || cur.y != lastReal.y) {
-                lastReal = cur;
-                lastChange = tick;
-                virtX = static_cast<float>(cur.x);
-                virtY = static_cast<float>(cur.y);
-                virtValid = true;
-            }
-            else if (!virtValid || tick - lastChange > 6) {
-                virtX = static_cast<float>(cur.x);
-                virtY = static_cast<float>(cur.y);
-                virtValid = true;
-                lastChange = tick;
-            }
-
-            RBX::Vec2 sp{};
-            if (!ProjectLocked(chAddr, rtAddr, vm, screenW, screenH, sp)) { Sleep(0); continue; }
-
-            float sx = sp.X - virtX;
-            float sy = sp.Y - virtY;
-
-            dbgDx = sx;
-            dbgDy = sy;
-
-            last = now.QuadPart;
-
-            if (fabsf(sx) < 1.0f && fabsf(sy) < 1.0f) { dbgState = 7; Sleep(0); continue; }
-
-            const float mag = sqrtf(sx * sx + sy * sy);
-            if (mag > packetLimit) {
-                const float k = packetLimit / mag;
+            if (Instant() && mag < 10.0f) {
+                const float k = (std::max)(mag - 0.5f, 0.35f) / mag;
                 sx *= k;
                 sy *= k;
+                mag *= k;
             }
 
-            sx *= gain;
-            sy *= gain;
+            sx *= TickGain(dt) * gain;
+            sy *= TickGain(dt) * gain;
 
-            // spend the whole remaining distance this tick. the game applies what
-            // it will take and the next tick only cleans up whatever it clamped,
-            // instead of the remainder waiting for a following frame.
-            float leftX = sx;
-            float leftY = sy;
+            float leftX = sx, leftY = sy;
+            const float chunk = 120.0f;
 
             for (int i = 0; i < 32; ++i) {
-                if (fabsf(leftX) < 1.0f && fabsf(leftY) < 1.0f) break;
-
-                float cx = leftX;
-                float cy = leftY;
+                float cx = leftX, cy = leftY;
                 const float m = sqrtf(cx * cx + cy * cy);
-                if (m > chunk) {
-                    const float k = chunk / m;
-                    cx *= k;
-                    cy *= k;
-                }
+                if (m > chunk) { const float k = chunk / m; cx *= k; cy *= k; }
 
                 MoveMouse(cx, cy);
                 leftX -= cx;
                 leftY -= cy;
+
+                if (fabsf(leftX) < 0.01f && fabsf(leftY) < 0.01f) break;
             }
-
-            virtX = sp.X - leftX;
-            virtY = sp.Y - leftY;
-
-            ++dbgSteps;
-            dbgState = 8;
-
-            Sleep(0);
         }
+        else {
+            // absolute. place the cursor exactly on the target, no accumulator and no
+            // truncation drift, so the full residual is correct
+            dbgGain = 1.0f;
+
+            const float tx = std::clamp(static_cast<float>(cur.x) + sx * TickGain(dt), 0.0f, screenW - 1.0f);
+            const float ty = std::clamp(static_cast<float>(cur.y) + sy * TickGain(dt), 0.0f, screenH - 1.0f);
+
+            SetCursorPos(static_cast<int>(lroundf(tx)), static_cast<int>(lroundf(ty)));
+        }
+
+        ++dbgSteps;
+        dbgState = 8;
     }
 
     inline void EnsureStarted()
     {
-        if (g_run.load()) return;
+        if (g_started.exchange(true)) return;
         timeBeginPeriod(1);
-        g_run.store(true);
-        std::thread(Worker).detach();
+        DisableAccel();
     }
 
     inline void Stop()
     {
-        if (!g_run.exchange(false)) return;
+        if (!g_started.exchange(false)) return;
         timeEndPeriod(1);
         Release();
+        RestoreAccel();
     }
 
     inline void RunAimbot(const RBX::Mat4& viewMatrix) {
         EnsureStarted();
 
         if (!variables::Aimbot::enabled) { dbgState = 0; Release(); return; }
-        if (variables::Aimbot::aimbotKey <= 0) { dbgState = 2; ClearLock(); RestoreAccel(); ReleaseCam(); return; }
+        if (variables::Aimbot::aimbotKey <= 0) { dbgState = 2; ClearLock(); ReleaseCam(); return; }
 
         const bool cameraMode = variables::Aimbot::aimMethod == 1;
         const bool holding = KeyDown();
 
-        // engaged for the whole time camera mode is selected, so the controller
-        // is already out of the way before you press the key
-        HoldCameraType(cameraMode && variables::Aimbot::cameraScriptable);
+        if (cameraMode && !cam.active && Globals::camera.Addr != 0) {
+            const rbx::matrix3_t cur = memory->read<rbx::matrix3_t>(Globals::camera.Addr + Offsets::Camera::Rotation);
+
+            RBX::Vec3 fwd{ -cur.data[6], -cur.data[7], -cur.data[8] };
+            float fl = sqrtf(fwd.X * fwd.X + fwd.Y * fwd.Y + fwd.Z * fwd.Z);
+            if (fl < 0.5f) {
+                fwd = RBX::Vec3{ -cur.data[0], -cur.data[1], -cur.data[2] };
+                fl = sqrtf(fwd.X * fwd.X + fwd.Y * fwd.Y + fwd.Z * fwd.Z);
+            }
+            if (fl > 0.5f) {
+                fwd.X /= fl; fwd.Y /= fl; fwd.Z /= fl;
+                QBasis(fwd, cam.cur);
+            }
+
+            cam.active = true;
+        }
+
+        if (useScriptable)
+            HoldCameraType(cameraMode);
 
         if (!holding) { dbgState = 1; Release(); return; }
 
         if (lockedPlayerAddr != 0 && !RefreshLock())
             ClearLock();
-
-        if (!cameraMode) DisableAccel();
-
-        const bool instant = Instant();
 
         const float screenW = static_cast<float>(GetSystemMetrics(SM_CXSCREEN));
         const float screenH = static_cast<float>(GetSystemMetrics(SM_CYSCREEN));
@@ -765,10 +865,7 @@ namespace Aimbot {
         POINT mouseScreen;
         GetCursorPos(&mouseScreen);
 
-        POINT mouseClient = mouseScreen;
-        if (game) ScreenToClient(game, &mouseClient);
-
-        const RBX::Vec2 aimCenter = { static_cast<float>(mouseClient.x), static_cast<float>(mouseClient.y) };
+        const RBX::Vec2 aimCenter = { static_cast<float>(mouseScreen.x), static_cast<float>(mouseScreen.y) };
         const RBX::Vec2 viewCentre = { screenW * 0.5f, screenH * 0.5f };
 
         if (lockedPlayerAddr == 0 || !stickyAim) {
@@ -779,6 +876,8 @@ namespace Aimbot {
             uintptr_t bestAddr = 0;
             uintptr_t bestChar = 0;
             uintptr_t bestRoot = 0;
+
+            const float fov = FovRadius();
 
             RBX::Vec3 me{};
             const bool haveMe = LocalPos(me);
@@ -820,7 +919,7 @@ namespace Aimbot {
                         bestRoot = plr.rootPartAddr;
                     }
                 }
-                else if (score < variables::Aimbot::fovRadius && score < best) {
+                else if (score < fov && score < best) {
                     best = score;
                     bestAddr = plr.playerAddr;
                     bestChar = plr.characterAddr;
@@ -833,8 +932,8 @@ namespace Aimbot {
                     lockedPlayerAddr = bestAddr;
                     lockedCharAddr = bestChar;
                     lockedRootAddr = bestRoot;
-                    accX = 0.0f;
-                    accY = 0.0f;
+                    accX.store(0.0f, std::memory_order_relaxed);
+                    accY.store(0.0f, std::memory_order_relaxed);
                     g_track.valid = false;
                     g_vel = RBX::Vec3{};
                     ReleaseCam();
@@ -851,8 +950,6 @@ namespace Aimbot {
             }
         }
 
-        dbgState = 5;
-
         if (unlockOnKill && lockedCharAddr != 0 && Dead(RBX::RbxInstance(lockedCharAddr))) {
             ClearLock();
             ReleaseCam();
@@ -861,36 +958,7 @@ namespace Aimbot {
 
         if (cameraMode) { RunCameraAim(); return; }
 
-        if (instant) return;
-
-        RBX::Vec2 targetScreenPos{};
-        if (!ProjectLocked(lockedCharAddr, lockedRootAddr, viewMatrix, screenW, screenH, targetScreenPos)) {
-            dbgState = 6;
-            ClearLock();
-            return;
-        }
-
-        float dx = targetScreenPos.X - static_cast<float>(mouseClient.x);
-        float dy = targetScreenPos.Y - static_cast<float>(mouseClient.y);
-
-        dbgDx = dx;
-        dbgDy = dy;
-
-        if (fabsf(dx) < 0.4f && fabsf(dy) < 0.4f) { dbgState = 7; return; }
-
-        const float smooth = variables::Aimbot::smoothing;
-        dx /= smooth;
-        dy /= smooth;
-
-        const float mag = sqrtf(dx * dx + dy * dy);
-        if (mag > 160.0f) {
-            const float k = 160.0f / mag;
-            dx *= k;
-            dy *= k;
-        }
-
-        dbgState = 8;
-        MoveMouse(dx, dy);
+        MouseAim(viewMatrix);
     }
 
     // ---- trigger bot ----
@@ -924,7 +992,6 @@ namespace Aimbot {
 
         POINT cur;
         GetCursorPos(&cur);
-        ScreenToClient(game, &cur);
 
         const RBX::Vec2 centre = { static_cast<float>(cur.x), static_cast<float>(cur.y) };
 

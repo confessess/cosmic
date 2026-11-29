@@ -117,10 +117,15 @@ private:
     ID3D11RenderTargetView* renderTarget;
 
     int clientX = 0, clientY = 0, clientW = 0, clientH = 0;
+    bool affinityOn = false;
 
     void SetupD3D11(HWND hwnd, int w, int h) {
         DXGI_SWAP_CHAIN_DESC sd;
         ZeroMemory(&sd, sizeof(sd));
+
+        // discard, one buffer. the flip model only honours per-pixel alpha through
+        // a composition swap chain; on a plain hwnd it presents opaque, which
+        // blacked out the whole game behind the overlay.
         sd.BufferCount = 1;
         sd.BufferDesc.Width = w;
         sd.BufferDesc.Height = h;
@@ -130,7 +135,7 @@ private:
         sd.SampleDesc.Count = 1;
         sd.Windowed = TRUE;
         sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        sd.Flags = 0;
 
         D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
         D3D_FEATURE_LEVEL obtainedLevel;
@@ -141,7 +146,7 @@ private:
             &swapChain, &d3dDevice, &obtainedLevel, &d3dContext
         );
 
-        if (hr == DXGI_ERROR_UNSUPPORTED) {
+        if (FAILED(hr)) {
             D3D11CreateDeviceAndSwapChain(
                 nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
                 levels, 2, D3D11_SDK_VERSION, &sd,
@@ -161,7 +166,14 @@ private:
         if (!swapChain || !d3dContext) return;
         if (renderTarget) { renderTarget->Release(); renderTarget = nullptr; }
         d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
-        if (FAILED(swapChain->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0))) return;
+
+        if (FAILED(swapChain->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0))) {
+            // a failed resize leaves no target at all, so rebuild the whole chain
+            // rather than presenting nothing until the next successful one
+            CleanupD3D11();
+            SetupD3D11(windowHandle, w, h);
+            return;
+        }
 
         ID3D11Texture2D* backBuffer = nullptr;
         if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer) {
@@ -277,6 +289,9 @@ public:
         ShowWindow(windowHandle, SW_SHOWNA);
         UpdateWindow(windowHandle);
 
+        SetWindowDisplayAffinity(windowHandle, WDA_NONE);
+        affinityOn = false;
+
         SetupD3D11(windowHandle, screenW, screenH);
 
         RAWINPUTDEVICE rid{};
@@ -344,8 +359,10 @@ public:
 
         overlay_hit::menuOpen = variables::menuOpen && active;
 
-        if (variables::Misc::streamProof) SetWindowDisplayAffinity(windowHandle, WDA_EXCLUDEFROMCAPTURE);
-        else SetWindowDisplayAffinity(windowHandle, WDA_NONE);
+        if (variables::Misc::streamProof != affinityOn) {
+            affinityOn = variables::Misc::streamProof;
+            SetWindowDisplayAffinity(windowHandle, affinityOn ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+        }
 
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -427,6 +444,17 @@ public:
                         ImGui::Combo("##output", &variables::Aimbot::aimMethod, outputs, 2);
                         if (variables::Aimbot::aimMethod == 1) {
                             ImGui::Checkbox("Force scriptable camera", &variables::Aimbot::cameraScriptable);
+                            ImGui::Checkbox("Flip direction", &variables::Aimbot::camFlip);
+                            if (Globals::camera.Addr != 0) {
+                                // temporary: every offset in the camera struct that
+                                // reads back as something an enum could plausibly be
+                                const uintptr_t c = Globals::camera.Addr;
+                                for (uintptr_t o = 0x100; o <= 0x1b0; o += 4) {
+                                    const int v = memory->read<int>(c + o);
+                                    if (v >= 0 && v <= 15)
+                                        ImGui::TextDisabled("%03x = %d", static_cast<unsigned>(o), v);
+                                }
+                            }
                             ImGui::TextDisabled("off only if a game breaks");
                         }
                         else {
@@ -781,8 +809,6 @@ public:
         HWND game = FindWindowW(nullptr, L"Roblox");
         if (!game) return;
 
-        // the overlay is positioned over the game client area, so client space is
-        // the same space the esp and the aimbot work in
         POINT p{};
         if (!GetCursorPos(&p)) return;
         ScreenToClient(game, &p);
@@ -798,13 +824,16 @@ public:
     void EndFrame() {
         ImGui::Render();
 
-        if (!d3dContext || !renderTarget) return;
+        if (!swapChain) return;
 
-        float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        d3dContext->OMSetRenderTargets(1, &renderTarget, nullptr);
-        d3dContext->ClearRenderTargetView(renderTarget, clearColor);
+        if (renderTarget && d3dContext) {
+            float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            d3dContext->OMSetRenderTargets(1, &renderTarget, nullptr);
+            d3dContext->ClearRenderTargetView(renderTarget, clearColor);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        }
 
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        // always present, even without a target, so the flip chain keeps cycling
         swapChain->Present(0, 0);
     }
 
