@@ -15,6 +15,7 @@
 #include "../../src/core/config/apply.h"
 #include "../../src/core/config/whitelist.h"
 #include "../../src/core/features/aimbot/aimbot.h"
+#include "../../src/core/features/local/fly.h"
 #include "../../src/core/features/test/test.h"
 #include "../../src/core/features/visuals/preview.h"
 #include "../../src/core/variables/variables.h"
@@ -905,7 +906,6 @@ public:
 
                         if (variables::Local::flySpeed < 0.5f) variables::Local::flySpeed = 0.5f;
 
-                        ImGui::Checkbox("Platform stand", &variables::Local::flyPlatformStand);
                         ImGui::Checkbox("Flip forward", &variables::Local::flyFlip);
                         ImGui::TextDisabled("WASD move  space up  ctrl down");
                     }
@@ -941,6 +941,9 @@ public:
                     ImGui::TextDisabled("read %.2f ms  frame %.2f ms  #%llu",
                         Perf::readMs.load(), Perf::frameMs.load(),
                         static_cast<unsigned long long>(Perf::frames.load()));
+                    ImGui::TextDisabled("fly %s  src %s  look %.2f %.2f %.2f",
+                        variables::Local::flyEnabled ? "on" : "off", Fly::dbgSrc,
+                        Fly::dbgLook.X, Fly::dbgLook.Y, Fly::dbgLook.Z);
 
                     ImGui::TableNextColumn();
                     if (variables::Exploits::animation_changer) {
