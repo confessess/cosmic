@@ -16,13 +16,25 @@ namespace Chams {
     inline int w = 0;
     inline int h = 0;
 
-    inline bool Ensure(int tw, int th) {
-        if (!device || !context) return false;
-        if (rtv && srv && tw == w && th == h) return true;
+    // surfaced in the misc tab so a failed pass is visible instead of silent
+    inline int dbgOk = 0;
+    inline int dbgFail = 0;
+    inline int dbgVerts = 0;
+    inline const char* dbgReason = "idle";
 
+    inline void Shutdown() {
         if (rtv) { rtv->Release(); rtv = nullptr; }
         if (srv) { srv->Release(); srv = nullptr; }
         if (tex) { tex->Release(); tex = nullptr; }
+        w = 0;
+        h = 0;
+    }
+
+    inline bool Ensure(int tw, int th) {
+        if (!device || !context) { dbgReason = "no device"; return false; }
+        if (rtv && srv && tw == w && th == h) return true;
+
+        Shutdown();
 
         D3D11_TEXTURE2D_DESC td{};
         td.Width = static_cast<UINT>(tw);
@@ -34,9 +46,22 @@ namespace Chams {
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
-        if (FAILED(device->CreateTexture2D(&td, nullptr, &tex)) || !tex) return false;
-        if (FAILED(device->CreateRenderTargetView(tex, nullptr, &rtv)) || !rtv) return false;
-        if (FAILED(device->CreateShaderResourceView(tex, nullptr, &srv)) || !srv) return false;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &tex)) || !tex) {
+            dbgReason = "CreateTexture2D"; return false;
+        }
+
+        if (FAILED(device->CreateRenderTargetView(tex, nullptr, &rtv)) || !rtv) {
+            dbgReason = "CreateRTV"; Shutdown(); return false;
+        }
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = td.Format;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+
+        if (FAILED(device->CreateShaderResourceView(tex, &sd, &srv)) || !srv) {
+            dbgReason = "CreateSRV"; Shutdown(); return false;
+        }
 
         w = tw;
         h = th;
@@ -44,25 +69,27 @@ namespace Chams {
     }
 
     inline bool Pass(ImDrawList* list, int tw, int th) {
-        if (!list || list->VtxBuffer.Size == 0) return false;
-        if (!Ensure(tw, th)) return false;
+        if (!list || list->VtxBuffer.Size == 0) { dbgReason = "empty list"; ++dbgFail; return false; }
+        if (!sceneTarget) { dbgReason = "no scene target"; ++dbgFail; return false; }
+        if (!Ensure(tw, th)) { ++dbgFail; return false; }
+        if (!rtv || !srv) { dbgReason = "no views"; ++dbgFail; return false; }
 
-        const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        context->OMSetRenderTargets(1, &rtv, nullptr);
-        context->ClearRenderTargetView(rtv, clear);
+        dbgVerts = list->VtxBuffer.Size;
 
-        ImDrawData dd{};
-        dd.Valid = true;
+        ImDrawData dd;
         dd.DisplayPos = ImVec2(0.0f, 0.0f);
         dd.DisplaySize = ImVec2(static_cast<float>(tw), static_cast<float>(th));
         dd.FramebufferScale = ImVec2(1.0f, 1.0f);
         dd.AddDrawList(list);
-        dd.TotalVtxCount = list->VtxBuffer.Size;
-        dd.TotalIdxCount = list->IdxBuffer.Size;
 
+        const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        context->OMSetRenderTargets(1, &rtv, nullptr);
+        context->ClearRenderTargetView(rtv, clear);
         ImGui_ImplDX11_RenderDrawData(&dd);
+        context->OMSetRenderTargets(1, &sceneTarget, nullptr);
 
-        if (sceneTarget) context->OMSetRenderTargets(1, &sceneTarget, nullptr);
+        dbgReason = "ok";
+        ++dbgOk;
         return true;
     }
 }

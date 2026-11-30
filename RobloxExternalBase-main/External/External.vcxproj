@@ -52,6 +52,7 @@
     <ClInclude Include="src\core\config\config.h" />
     <ClInclude Include="src\core\config\whitelist.h" />
     <ClInclude Include="src\core\features\exploits\exploits.h" />
+    <ClInclude Include="src\core\features\local\fly.h" />
     <ClInclude Include="src\core\features\test\test.h" />
     <ClInclude Include="src\core\features\visuals\preview.h" />
     <ClInclude Include="src\core\features\visuals\visuals.h" />
@@ -60,6 +61,7 @@
     <ClInclude Include="src\core\tp_handler\tp_handler.h" />
     <ClInclude Include="src\core\variables\variables.h" />
     <ClInclude Include="src\memory\memory.h" />
+    <ClInclude Include="src\render\chams_target.h" />
     <ClInclude Include="src\render\render.h" />
     <ClInclude Include="src\sdk\client_version.h" />
     <ClInclude Include="src\sdk\math.h" />

@@ -3,7 +3,6 @@
 #include "../../../../src/sdk/window.h"
 #include "../../../../src/core/cache/cache.h"
 #include "../../../../src/core/variables/variables.h"
-#include "../../../../src/render/chams_target.h"
 #include "../../../../ext/imgui/imgui.h"
 #include <string>
 #include <string_view>
@@ -21,12 +20,6 @@ namespace Visuals {
     inline constexpr float kWorldVelMax = 4.0f;
     inline constexpr float kWorldAlphaUp = 0.35f;
     inline constexpr float kWorldAlphaDown = 0.50f;
-
-    // fill is drawn opaque into an offscreen target, then composited once at this
-    // alpha, so the body stays visible through it and overlaps never stack
-    inline constexpr ImU32 kChamsFill = IM_COL32(150, 130, 235, 255);
-    inline constexpr ImU32 kChamsEdge = IM_COL32(248, 248, 255, 220);
-    inline constexpr int   kChamsTintAlpha = 165;
 
     struct RootSample
     {
@@ -355,135 +348,6 @@ namespace Visuals {
         }
     }
 
-    inline bool PointInPoly(const ImVec2& p, const std::vector<ImVec2>& poly)
-    {
-        bool inside = false;
-        const size_t n = poly.size();
-
-        for (size_t i = 0, j = n - 1; i < n; j = i++) {
-            const ImVec2& a = poly[i];
-            const ImVec2& b = poly[j];
-
-            if (((a.y > p.y) != (b.y > p.y)) &&
-                (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x))
-                inside = !inside;
-        }
-
-        return inside;
-    }
-
-    inline ImDrawList* g_chamsList = nullptr;
-    inline std::vector<std::vector<ImVec2>> g_chamPolys;
-
-    inline void PrepareChams()
-    {
-        g_chamPolys.clear();
-
-        if (!g_chamsList) g_chamsList = new ImDrawList(ImGui::GetDrawListSharedData());
-
-        g_chamsList->_ResetForNewFrame();
-        g_chamsList->PushTextureID(ImGui::GetIO().Fonts->TexID);
-        g_chamsList->PushClipRect(ImVec2(0.0f, 0.0f), ImGui::GetIO().DisplaySize, false);
-    }
-
-    // fills only, into the offscreen list
-    inline void DrawChams(const PartFrame& frame, const RBX::Mat4& viewMatrix,
-        const RBX::Vec2& dimensions, const RBX::Vec3& worldOffset = RBX::Vec3{})
-    {
-        if (!g_chamsList) return;
-
-        static const int r6[] = { P_HEAD, P_TORSO, P_L_UP_ARM, P_R_UP_ARM, P_L_UP_LEG, P_R_UP_LEG };
-        static const int r15[] = {
-            P_HEAD, P_UPPER_TORSO, P_LOWER_TORSO, P_L_UP_ARM, P_L_LO_ARM, P_L_HAND,
-            P_R_UP_ARM, P_R_LO_ARM, P_R_HAND, P_L_UP_LEG, P_L_LO_LEG, P_L_FOOT,
-            P_R_UP_LEG, P_R_LO_LEG, P_R_FOOT
-        };
-
-        const int* list = frame.r6 ? r6 : r15;
-        const int count = frame.r6 ? 6 : 15;
-
-        const auto addHull = [&](const PartSample& s) {
-            if (!s.ok || s.prim == 0) return;
-
-            RBX::Vec3 size = s.size;
-            if (size.X <= 0.0f || size.Y <= 0.0f || size.Z <= 0.0f)
-                size = memory->read<RBX::Vec3>(s.prim + Offsets::Primitive::Size);
-
-            if (!std::isfinite(size.X) || !std::isfinite(size.Y) || !std::isfinite(size.Z)) return;
-
-            const float hx = (std::max)(size.X, 0.1f) * 0.5f;
-            const float hy = (std::max)(size.Y, 0.1f) * 0.5f;
-            const float hz = (std::max)(size.Z, 0.1f) * 0.5f;
-
-            std::vector<rbx::vector2_t> pts;
-            pts.reserve(8);
-
-            for (int c = 0; c < 8; ++c) {
-                const float sx = (c & 1) ? hx : -hx;
-                const float sy = (c & 2) ? hy : -hy;
-                const float sz = (c & 4) ? hz : -hz;
-
-                const RBX::Vec3 corner = {
-                    s.pos.X + s.right.X * sx + s.up.X * sy + s.look.X * sz + worldOffset.X,
-                    s.pos.Y + s.right.Y * sx + s.up.Y * sy + s.look.Y * sz + worldOffset.Y,
-                    s.pos.Z + s.right.Z * sx + s.up.Z * sy + s.look.Z * sz + worldOffset.Z
-                };
-
-                RBX::Vec2 screen{};
-                if (!W2S::WorldToScreen(corner, viewMatrix, dimensions, screen)) continue;
-
-                pts.push_back({ screen.X, screen.Y });
-            }
-
-            if (pts.size() < 3) return;
-
-            const auto hull = rbx::convex_hull(pts);
-            if (hull.size() < 3) return;
-
-            std::vector<ImVec2> poly;
-            poly.reserve(hull.size());
-            for (const auto& p : hull) poly.push_back(ImVec2(p.x, p.y));
-
-            g_chamsList->AddConvexPolyFilled(poly.data(), static_cast<int>(poly.size()), kChamsFill);
-            g_chamPolys.push_back(std::move(poly));
-            };
-
-        for (int i = 0; i < count; ++i) addHull(frame.s[list[i]]);
-        for (const auto& s : frame.extra) addHull(s);
-    }
-
-    // outline over the composited result. only the edges not buried inside another
-    // part, so the rim traces the outer boundary and nothing else
-    inline void DrawChamsOutline(ImDrawList* drawList)
-    {
-        for (size_t i = 0; i < g_chamPolys.size(); ++i) {
-            const auto& poly = g_chamPolys[i];
-            const size_t n = poly.size();
-
-            for (size_t e = 0; e < n; ++e) {
-                const ImVec2 a = poly[e];
-                const ImVec2 b = poly[(e + 1) % n];
-
-                for (int s = 0; s < 3; ++s) {
-                    const float t0 = static_cast<float>(s) / 3.0f;
-                    const float t1 = static_cast<float>(s + 1) / 3.0f;
-
-                    const ImVec2 p0(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0);
-                    const ImVec2 p1(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1);
-                    const ImVec2 mid((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
-
-                    bool covered = false;
-                    for (size_t k = 0; k < g_chamPolys.size() && !covered; ++k) {
-                        if (k == i) continue;
-                        if (PointInPoly(mid, g_chamPolys[k])) covered = true;
-                    }
-
-                    if (!covered) drawList->AddLine(p0, p1, kChamsEdge, 1.3f);
-                }
-            }
-        }
-    }
-
     inline void DrawBone(ImDrawList* drawList, const PartFrame& frame, int a, int b,
         const RBX::Mat4& viewMatrix, const RBX::Vec2& dimensions,
         ImU32 color, float thickness, bool outline, const RBX::Vec3& worldOffset)
@@ -762,43 +626,6 @@ namespace Visuals {
             return off;
             };
 
-        // pass one: sample and fill the chams target, which has to be composited
-        // before anything else is drawn so it sits underneath
-        if (variables::ESP::chams) {
-            PrepareChams();
-
-            for (auto& plr : PlayerCache::players) {
-                if (!plr.isValid) continue;
-                if (localCharacter.Addr != 0 && plr.characterAddr == localCharacter.Addr) continue;
-
-                PartFrame& pf = SampleParts(RBX::RbxInstance(plr.characterAddr));
-                const RBX::Vec3 off = leadOffsetFor(plr.characterAddr);
-
-                g_seen[plr.characterAddr] = g_frame;
-                DrawChams(pf, viewMatrix, dimensions, off);
-            }
-
-            const int tw = static_cast<int>(screenSize.x);
-            const int th = static_cast<int>(screenSize.y);
-
-            if (tw > 0 && th > 0) {
-                if (Chams::Pass(g_chamsList, tw, th) && Chams::srv) {
-                    drawList->AddImage(reinterpret_cast<ImTextureID>(Chams::srv),
-                        ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(tw), static_cast<float>(th)),
-                        ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
-                        IM_COL32(255, 255, 255, kChamsTintAlpha));
-                }
-                else {
-                    for (auto& poly : g_chamPolys)
-                        drawList->AddConvexPolyFilled(poly.data(), static_cast<int>(poly.size()),
-                            IM_COL32(150, 130, 235, kChamsTintAlpha));
-                }
-
-                DrawChamsOutline(drawList);
-            }
-        }
-
-        // pass two: everything else
         for (auto& plr : PlayerCache::players) {
             if (!plr.isValid) continue;
             if (localCharacter.Addr != 0 && plr.characterAddr == localCharacter.Addr) continue;

@@ -19,6 +19,7 @@
 #include "src/core/features/visuals/visuals.h"
 #include "src/core/features/aimbot/aimbot.h"
 #include "src/core/features/exploits/exploits.h"
+#include "src/core/features/local/fly.h"
 #include "src/core/features/test/test.h"
 #include "src/render/render.h"
 #include "src/sdk/offsets_remote.h"
@@ -77,7 +78,7 @@ namespace
 
 		printf("\n  press enter to close\n");
 		FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
-		_getch();
+		(void)_getch();
 	}
 
 	bool isgamerunning(const wchar_t* windowTitle)
@@ -312,6 +313,9 @@ std::int32_t main(int argc, char** argv)
 		W2S::Capture();
 
 		PlayerCache::updateplayers();
+
+		Fly::Update();
+
 		const auto viewMatrix = Globals::renderEngine.GetViewMat();
 
 		Visuals::RenderESP(drawList, viewMatrix);
@@ -351,6 +355,7 @@ std::int32_t main(int argc, char** argv)
 
 	Globals::running = false;
 	Aimbot::Stop();
+	Fly::Release();
 	timeEndPeriod(1);
 	if (tpThread.joinable()) tpThread.join();
 	if (localThread.joinable()) localThread.join();

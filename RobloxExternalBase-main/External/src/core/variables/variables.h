@@ -57,6 +57,12 @@ namespace variables {
         inline bool jumpEnabled = false;
         inline float jumpPower = 50.0f;
         inline bool desyncEnabled = false;
+
+        inline bool flyEnabled = false;
+        inline float flySpeed = 60.0f;
+        inline int flyMode = 0;
+        inline bool flyPlatformStand = true;
+        inline bool flyFlip = false;
     }
 
     namespace Misc {

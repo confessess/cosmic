@@ -90,6 +90,7 @@ inline void Panic()
     variables::Local::speedEnabled = false;
     variables::Local::jumpEnabled = false;
     variables::Local::desyncEnabled = false;
+    variables::Local::flyEnabled = false;
     variables::Exploits::animation_changer = false;
     variables::ESP::enabled = false;
     variables::Aimbot::enabled = false;
@@ -343,8 +344,8 @@ private:
     }
 
     void CleanupD3D11() {
-        Chams::Shutdown();
         Chams::sceneTarget = nullptr;
+        Chams::Shutdown();
         Chams::context = nullptr;
         Chams::device = nullptr;
 
@@ -882,8 +883,39 @@ public:
                     }
                     else ImGui::TextDisabled("current  n/a");
 
+                    ImGui::TableNextColumn();
                     Section("State");
                     if (ImGui::Checkbox("Desync", &variables::Local::desyncEnabled)) Config::SyncMask();
+
+                    Section("Fly");
+                    ImGui::Checkbox("Enable fly", &variables::Local::flyEnabled);
+
+                    if (variables::Local::flyEnabled) {
+                        const char* flyModes[] = { "Velocity", "CFrame", "Tween", "Anchored" };
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::Combo("##flymode", &variables::Local::flyMode, flyModes, 4);
+
+                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 62.0f);
+                        ImGui::SliderFloat("##flyspeed", &variables::Local::flySpeed, 1.0f, 500.0f, "Speed  %.0f");
+
+                        ImGui::SameLine(0, 6);
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::InputFloat("##flyspeedin", &variables::Local::flySpeed, 0.0f, 0.0f, "%.0f",
+                            ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_AutoSelectAll);
+
+                        if (variables::Local::flySpeed < 0.5f) variables::Local::flySpeed = 0.5f;
+
+                        ImGui::Checkbox("Platform stand", &variables::Local::flyPlatformStand);
+                        ImGui::Checkbox("Flip forward", &variables::Local::flyFlip);
+                        ImGui::TextDisabled("WASD move  space up  ctrl down");
+                    }
+
+                    ImGui::TableNextColumn();
+                    Section("Info");
+                    ImGui::TextDisabled("velocity  collides");
+                    ImGui::TextDisabled("cframe  instant, clips");
+                    ImGui::TextDisabled("tween  eased, clips");
+                    ImGui::TextDisabled("anchored  rigid, clips");
                     ImGui::EndTable();
                 }
                 ImGui::EndTabItem();
