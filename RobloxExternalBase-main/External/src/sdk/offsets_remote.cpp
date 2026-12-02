@@ -33,6 +33,8 @@ namespace {
         { "BasePart::Position",       "Primitive::Position" },
         { "BasePart::Size",           "Primitive::Size" },
         { "DataModel::CurrentCamera", "Workspace::CurrentCamera" },
+        { "Weld::Part0",              "JointInstance::Part0" },
+        { "Weld::Part1",              "JointInstance::Part1" },
     };
 
     constexpr int kMinFields = 20;
@@ -103,6 +105,33 @@ namespace {
             if (filled.count(e.name)) Offsets::ResolvedNames.push_back(e.name);
     }
 
+    // Fills anything a source left at zero. theo's dumper reports some of these
+    // as 0x0 when its scan fails; leaving them zero reads a vtable instead.
+    void applyFallbacks(std::unordered_map<std::string, uintptr_t*>& lookup,
+        std::unordered_set<std::string>& filled, int& total) {
+
+        auto set = [&](const char* name, uintptr_t value) {
+            if (filled.count(name)) return;
+            auto it = lookup.find(name);
+            if (it == lookup.end()) return;
+            *it->second = value;
+            filled.insert(name);
+            ++total;
+            };
+
+        set("DataModel::ScriptContext", 0x440);
+        set("Instance::Name", 0x0);
+        set("Player::Team", 0x2d8);
+        set("Player::DisplayName", 0x138);
+        set("Player::UserId", 0xd0);
+        set("Humanoid::JumpPower", 0x1a4);
+        set("Humanoid::RigType", 0x1c0);
+        set("Camera::Position", 0xfc);
+        set("Camera::Rotation", 0xd8);
+        set("Camera::ViewportSize", 0x2cc);
+        set("Camera::FieldOfView", 0x140);
+    }
+
     bool httpGet(const std::wstring& url, std::string& out) {
         auto sp = url.find(L"://");
         if (sp == std::wstring::npos) return false;
@@ -113,7 +142,7 @@ namespace {
         std::wstring host = rest.substr(0, slash);
         std::wstring path = rest.substr(slash);
 
-        HINTERNET s = WinHttpOpen(L"cosmic/1.6", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        HINTERNET s = WinHttpOpen(L"cosmic/1.7", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!s) return false;
         HINTERNET c = WinHttpConnect(s, host.c_str(),
@@ -178,8 +207,9 @@ namespace {
                 if (t.empty()) continue;
             }
             if (t.rfind("namespace ", 0) == 0) {
-                auto a = t.find(' ', 10) + 1;
-                auto b = t.find_first_of(" {", a);
+                const size_t a = 10; // past "namespace "
+                const auto b = t.find_first_of(" {", a);
+                if (b == std::string::npos) continue;
                 ns.push_back(t.substr(a, b - a));
                 continue;
             }
@@ -349,7 +379,9 @@ namespace Offsets {
             total += n;
         }
 
-        if (!total) reason = "no readable dump in " + dir;
+        applyFallbacks(lookup, filled, total);
+
+        if (total < kMinFields) reason = "not enough fields in " + dir;
         recordResolved(filled);
         return total;
     }
@@ -492,22 +524,7 @@ namespace Offsets {
             }
         }
 
-        auto fallback = [&](const char* name, uintptr_t value) {
-            if (filled.count(name)) return;
-            auto it = lookup.find(name);
-            if (it == lookup.end()) return;
-            *it->second = value;
-            filled.insert(name);
-            ++total;
-            };
-
-        fallback("DataModel::ScriptContext", 0x440);
-        fallback("Instance::Name", 0x0);
-        fallback("Player::Team", 0x2d8);
-        fallback("Player::DisplayName", 0x138);
-        fallback("Player::UserId", 0xd0);
-        fallback("Humanoid::JumpPower", 0x1a4);
-        fallback("Humanoid::RigType", 0x1c0);
+        applyFallbacks(lookup, filled, total);
 
         MissingFields.clear();
         for (auto& e : registry())

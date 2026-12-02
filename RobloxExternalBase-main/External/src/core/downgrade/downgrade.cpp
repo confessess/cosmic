@@ -23,12 +23,26 @@ namespace Downgrade {
         return Builds::VersionsRoot() / tag;
     }
 
+    // A build Roblox already installed and left on disk. Cheaper than downloading.
+    std::filesystem::path LocalBuild(const std::string& tag) {
+        std::error_code ec;
+        const auto p = Builds::RobloxVersionsRoot() / tag / "RobloxPlayerBeta.exe";
+        return std::filesystem::exists(p, ec) ? p : std::filesystem::path();
+    }
+
     bool Available(const std::string& tag) {
+        if (!LocalBuild(tag).empty()) return true;
         std::error_code ec;
         return std::filesystem::exists(InstallDir(tag) / "RobloxPlayerBeta.exe", ec);
     }
 
     bool Install(const std::string& tag, std::filesystem::path& exeOut) {
+        if (auto local = LocalBuild(tag); !local.empty()) {
+            printf("[downgrade] %s already installed, using it\n", tag.c_str());
+            exeOut = local;
+            return true;
+        }
+
         const auto root = InstallDir(tag);
         exeOut = root / "RobloxPlayerBeta.exe";
 

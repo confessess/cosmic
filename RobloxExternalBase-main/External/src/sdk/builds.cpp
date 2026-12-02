@@ -60,6 +60,12 @@ namespace Builds {
         return std::filesystem::path(buf) / "Cosmic" / "versions";
     }
 
+    std::filesystem::path RobloxVersionsRoot() {
+        wchar_t buf[MAX_PATH]{};
+        if (!GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH)) return {};
+        return std::filesystem::path(buf) / "Roblox" / "Versions";
+    }
+
     std::vector<Entry> Load() {
         std::vector<Entry> out;
 
@@ -162,6 +168,7 @@ namespace Builds {
             std::error_code ec;
             std::filesystem::remove_all(OffsetsRoot() / x.tag, ec);
             std::filesystem::remove_all(VersionsRoot() / x.tag, ec);
+            std::filesystem::remove_all(RobloxVersionsRoot() / x.tag, ec);
             printf("[builds] evicted %s\n", x.tag.c_str());
             ++removed;
         }
