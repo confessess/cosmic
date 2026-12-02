@@ -9,11 +9,17 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
+#include <algorithm>
 #include "src/memory/memory.h"
 #include "src/sdk/offsets.h"
+#include "src/sdk/offsets_remote.h"
+#include "src/sdk/client_version.h"
+#include "src/sdk/builds.h"
 #include "src/sdk/sdk.h"
+#include "src/sdk/structs.h"
 #include "src/sdk/w2s.h"
 #include "src/core/cache/cache.h"
+#include "src/core/downgrade/downgrade.h"
 #include "src/core/globals/globals.h"
 #include "src/core/tp_handler/tp_handler.h"
 #include "src/core/features/visuals/visuals.h"
@@ -22,8 +28,6 @@
 #include "src/core/features/local/fly.h"
 #include "src/core/features/test/test.h"
 #include "src/render/render.h"
-#include "src/sdk/offsets_remote.h"
-#include "src/sdk/client_version.h"
 #include "src/ui/loader.h"
 #include "src/core/auth.h"
 #include "src/core/config/config.h"
@@ -35,38 +39,36 @@ namespace
 {
 	constexpr const char* app = "RobloxPlayerBeta.exe";
 	constexpr const wchar_t* apptitle = L"Roblox";
-	constexpr int kMenuKey = VK_RSHIFT; // 0xA1
+	constexpr int kMenuKey = VK_RSHIFT;
+	constexpr int kMinFields = 20;
 
 	HWND g_console = nullptr;
+
+	struct OffSnap { uintptr_t* slot; uintptr_t value; };
+	std::vector<OffSnap> g_offSnap;
 
 	void showLog()
 	{
 		if (!g_console) {
 			if (!AllocConsole()) return;
-
 			FILE* f = nullptr;
 			freopen_s(&f, "CONOUT$", "w", stdout);
 			freopen_s(&f, "CONOUT$", "w", stderr);
-
 			g_console = GetConsoleWindow();
 			if (g_console) SetConsoleTitleW(L"Cosmic");
 		}
-
 		if (g_console) ShowWindow(g_console, SW_SHOW);
 	}
 
 	void clearLog()
 	{
 		if (!g_console) return;
-
 		HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
 		CONSOLE_SCREEN_BUFFER_INFO info{};
 		if (!GetConsoleScreenBufferInfo(h, &info)) return;
-
 		const DWORD cells = DWORD(info.dwSize.X) * DWORD(info.dwSize.Y);
 		DWORD written = 0;
 		const COORD home{ 0, 0 };
-
 		FillConsoleOutputCharacterW(h, L' ', cells, home, &written);
 		FillConsoleOutputAttribute(h, info.wAttributes, cells, home, &written);
 		SetConsoleCursorPosition(h, home);
@@ -75,7 +77,6 @@ namespace
 	void pauseLog()
 	{
 		if (!g_console) return;
-
 		printf("\n  press enter to close\n");
 		FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
 		(void)_getch();
@@ -86,119 +87,157 @@ namespace
 		return FindWindowW(nullptr, windowTitle) != nullptr;
 	}
 
+	std::filesystem::path offsetsDir(const std::string& tag)
+	{
+		return Builds::OffsetsRoot() / tag;
+	}
+
+	void snapshotOffsets()
+	{
+		for (auto& e : Offsets::Registry()) g_offSnap.push_back({ e.ptr, *e.ptr });
+	}
+
+	void restoreOffsets()
+	{
+		for (auto& s : g_offSnap) *s.slot = s.value;
+		Offsets::ClientVersion = Offsets::InstalledVersion;
+		Offsets::AppliedVersion = Offsets::InstalledVersion;
+		Structs::ClientVersion = Offsets::InstalledVersion;
+		Offsets::RolledBack = false;
+	}
+
+	bool validate()
+	{
+		const auto base = memory->get_module_address();
+		if (!base) return false;
+
+		const auto fdm = memory->read<uintptr_t>(base + Offsets::FakeDataModel::Pointer);
+		if (!fdm) return false;
+
+		const auto dm = memory->read<uintptr_t>(fdm + Offsets::FakeDataModel::RealDataModel);
+		if (!dm) return false;
+
+		if (!memory->read<uintptr_t>(base + Offsets::VisualEngine::Pointer)) return false;
+
+		RBX::RbxInstance d(dm);
+		if (d.FindChildByClass("Workspace").Addr == 0) return false;
+
+		const auto pl = d.FindChildByClass("Players");
+		if (pl.Addr == 0) return false;
+
+		if (!memory->read<uintptr_t>(pl.Addr + Offsets::Player::LocalPlayer)) return false;
+		return true;
+	}
+
+	bool applySet(const std::string& tag)
+	{
+		restoreOffsets();
+
+		std::string why;
+		if (Offsets::ApplyLocalDump((offsetsDir(tag).string() + "\\"), why) < kMinFields) {
+			printf("[offsets] %s\n", why.c_str());
+			return false;
+		}
+
+		Offsets::AppliedVersion = tag;
+		Offsets::ClientVersion = tag;
+		Structs::ClientVersion = tag;
+		Offsets::RolledBack = (tag != Offsets::InstalledVersion);
+
+		if (!validate()) {
+			printf("[offsets] %s failed validation\n", tag.c_str());
+			return false;
+		}
+
+		printf("[offsets] active build: %s%s\n", tag.c_str(),
+			Offsets::RolledBack ? " (downgraded)" : "");
+
+		if (Offsets::CacheResolved(tag)) printf("[offsets] cached %s\n", tag.c_str());
+		return true;
+	}
+
+	bool attach()
+	{
+		if (!memory->find_process_id(app)) return false;
+		if (!memory->attach_to_process(app)) return false;
+		if (!memory->find_module_address(app)) return false;
+		return true;
+	}
+
+	bool waitForGame(int seconds)
+	{
+		for (int i = 0; i < seconds * 2; ++i) {
+			if (!isgamerunning(apptitle)) { Sleep(500); continue; }
+			if (memory->IsConnected() && validate()) return true;
+			Sleep(500);
+		}
+		return false;
+	}
+
+	bool init()
+	{
+		if (!attach()) {
+			printf("unable to attach roblox.\n");
+			return false;
+		}
+
+		const auto base = memory->get_module_address();
+		if (!base) return false;
+
+		const auto fdm = memory->read<uintptr_t>(base + Offsets::FakeDataModel::Pointer);
+		if (!fdm) { printf("fake datamodel pointer is null.\n"); return false; }
+
+		const auto dm = memory->read<uintptr_t>(fdm + Offsets::FakeDataModel::RealDataModel);
+		if (!dm) { printf("datamodel pointer is null.\n"); return false; }
+
+		const auto ve = memory->read<uintptr_t>(base + Offsets::VisualEngine::Pointer);
+		if (!ve) { printf("visualengine pointer is null.\n"); return false; }
+
+		Globals::dataModel = RBX::RbxInstance(dm);
+		Globals::renderEngine = RBX::RenderEngine(ve);
+		Globals::workspace = Globals::dataModel.FindChildByClass("Workspace");
+		Globals::players = Globals::dataModel.FindChildByClass("Players");
+		Globals::camera = Globals::workspace.FindChildByClass("Camera");
+
+		const auto lp = memory->read<uintptr_t>(Globals::players.Addr + Offsets::Player::LocalPlayer);
+		Globals::localPlayer = RBX::RbxInstance(lp);
+		return true;
+	}
+
 	void thread()
 	{
 		while (Globals::running) {
 			auto character = Globals::localPlayer.GetModelRef();
-			if (character.Addr == 0) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(50));
-				continue;
-			}
+			if (character.Addr == 0) { Sleep(50); continue; }
 
 			auto humanoid = character.FindChildByClass("Humanoid");
-			if (humanoid.Addr == 0) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(50));
-				continue;
-			}
+			if (humanoid.Addr == 0) { Sleep(50); continue; }
 
-			if (variables::Local::speedEnabled) {
-				RBX::ModifyWalkSpeed(humanoid, variables::Local::walkSpeed);
-			}
-
-			if (variables::Local::jumpEnabled) {
-				RBX::ModifyJumpPower(humanoid, variables::Local::jumpPower);
-			}
+			if (variables::Local::speedEnabled) RBX::ModifyWalkSpeed(humanoid, variables::Local::walkSpeed);
+			if (variables::Local::jumpEnabled) RBX::ModifyJumpPower(humanoid, variables::Local::jumpPower);
 
 			static bool lastDesyncState = false;
 			if (variables::Local::desyncEnabled != lastDesyncState) {
 				auto baseAddr = memory->get_module_address();
 				if (baseAddr) {
 					auto desyncAddr = baseAddr + Desync::PhysicsSenderMaxBandwidthBps;
-					if (variables::Local::desyncEnabled) {
-						memory->write<float>(desyncAddr, 0.0f);
-					}
-					else {
-						memory->write<float>(desyncAddr, 5.431432847722991e-41f);
-					}
+					if (variables::Local::desyncEnabled) memory->write<float>(desyncAddr, 0.0f);
+					else memory->write<float>(desyncAddr, 5.431432847722991e-41f);
 					lastDesyncState = variables::Local::desyncEnabled;
 				}
 			}
-
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			Sleep(50);
 		}
-	}
-
-	bool init()
-	{
-		if (!memory->find_process_id(app)) {
-			printf("unable to get pid.\nmake sure to launch roblox first.\n");
-			pauseLog();
-			return false;
-		}
-
-		if (!memory->attach_to_process(app)) {
-			printf("unable to attach roblox.\n");
-			return false;
-		}
-
-		if (!memory->find_module_address(app)) {
-			printf("unable to find main module address.\n");
-			return false;
-		}
-
-		auto baseAddr = memory->get_module_address();
-		if (!baseAddr) {
-			printf("base address is null.\n");
-			return false;
-		}
-
-		auto fakeDataModelAddr = baseAddr + Offsets::FakeDataModel::Pointer;
-		auto fakeDataModel = memory->read<uintptr_t>(fakeDataModelAddr);
-		if (!fakeDataModel) {
-			printf("fake datamodel pointer is null.\n");
-			return false;
-		}
-
-		auto dataModelAddr = fakeDataModel + Offsets::FakeDataModel::RealDataModel;
-		auto dataModelPtr = memory->read<uintptr_t>(dataModelAddr);
-		if (!dataModelPtr) {
-			printf("datamodel pointer is null.\n");
-			return false;
-		}
-
-		auto visualEngineAddr = baseAddr + Offsets::VisualEngine::Pointer;
-		auto visualEngine = memory->read<uintptr_t>(visualEngineAddr);
-		if (!visualEngine) {
-			printf("visualengine pointer is null.\n");
-			return false;
-		}
-
-		Globals::dataModel = RBX::RbxInstance(dataModelPtr);
-		Globals::renderEngine = RBX::RenderEngine(visualEngine);
-		Globals::workspace = Globals::dataModel.FindChildByClass("Workspace");
-		Globals::players = Globals::dataModel.FindChildByClass("Players");
-		Globals::camera = Globals::workspace.FindChildByClass("Camera");
-
-		auto localPlayerAddr = memory->read<uintptr_t>(Globals::players.Addr + Offsets::Player::LocalPlayer);
-		Globals::localPlayer = RBX::RbxInstance(localPlayerAddr);
-
-		return true;
 	}
 }
 
-
 std::int32_t main(int argc, char** argv)
 {
-	if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+	if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
 		SetProcessDPIAware();
-	}
 
 	timeBeginPeriod(1);
-
-	// the render thread is competing with the game's own threads on the same
-	// cores at default priority, which is where most of the jitter came from
 	SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-
 	{
 		DWORD mmTask = 0;
 		AvSetMmThreadCharacteristicsW(L"Games", &mmTask);
@@ -208,23 +247,71 @@ std::int32_t main(int argc, char** argv)
 	Config::Load(cfg);
 
 	Loader::LoaderWindow loader;
+	loader.SetVerifier([](const std::string& u, const std::string& k, std::string& err) {
+		if (Auth::Check(u, k)) return true;
+		err = Auth::ErrorText();
+		return false;
+		});
 
-	loader.SetVerifier([](const std::string& u, const std::string& k, std::string& err)
+	loader.SetResolver([&cfg](std::string& tag, std::string& reason) -> Loader::VersionState {
+		const auto installed = GetInstalledClientVersion();
+		if (installed.empty()) {
+			reason = "could not read installed client version";
+			return Loader::VersionState::Unavailable;
+		}
+
+		Offsets::InstalledVersion = installed;
+		snapshotOffsets();
+
+		// keep the window tidy before anything else
+		Builds::Trim(3, installed);
+
 		{
-			if (Auth::Check(u, k)) return true;
-			err = Auth::ErrorText();
-			return false;
+			std::string why;
+			if (Offsets::ApplyLocalDump((offsetsDir(installed).string() + "\\"), why) >= kMinFields)
+				return Loader::VersionState::Ok;
+		}
+
+		if (cfg.autoOffsets) {
+			if (Offsets::RefreshFromRemote(installed, Offsets::CollectVersions(), reason, false,
+				GetInstalledClientBuildTime()) >= kMinFields)
+				return Loader::VersionState::Ok;
+		}
+
+		if (!cfg.autoDowngrade) {
+			reason = "no offsets for " + installed + ", auto downgrade is off";
+			return Loader::VersionState::Unavailable;
+		}
+
+		auto paired = Builds::Load();
+
+		// already-downloaded builds first, newest first inside each group
+		std::stable_sort(paired.begin(), paired.end(),
+			[](const Builds::Entry& a, const Builds::Entry& b) {
+				const bool ac = Downgrade::Available(a.tag);
+				const bool bc = Downgrade::Available(b.tag);
+				if (ac != bc) return ac;
+				return a.added > b.added;
+			});
+
+		for (const auto& p : paired) {
+			if (p.tag == installed) continue;
+			if (!std::filesystem::exists(offsetsDir(p.tag) / "Offsets.hpp")) continue;
+
+			tag = p.tag;
+			reason = Downgrade::Available(p.tag)
+				? "no offsets for " + installed
+				: "no offsets for " + installed + ", build needs downloading";
+			return Loader::VersionState::NeedsDowngrade;
+		}
+
+		reason = "no offsets for " + installed + " and no stored build";
+		return Loader::VersionState::Unavailable;
 		});
 
 	bool authed = false;
-
-	if (loader.Initialize()) {
-		authed = loader.RunBlocking();
-	}
-	else {
-		authed = true;
-	}
-
+	if (loader.Initialize()) authed = loader.RunBlocking();
+	else authed = true;
 	if (!authed) return 0;
 
 	if (!isgamerunning(apptitle)) {
@@ -234,28 +321,57 @@ std::int32_t main(int argc, char** argv)
 		return 1;
 	}
 
-	const auto builds = Offsets::CollectVersions();
-	const auto version = (argc > 1) ? std::string(argv[1]) : GetInstalledClientVersion();
+	std::string target = Offsets::InstalledVersion;
 
-	if (version.empty()) {
-		showLog();
-		printf("could not read installed client version.\n");
-		pauseLog();
-		return 1;
-	}
+	if (loader.WantsDowngrade()) {
+		target = loader.DowngradeTag();
 
-	std::string reason;
-	if (Offsets::RefreshFromRemote(version, builds, reason) < 20) {
 		showLog();
-		printf("\n  This external is not updated for %s.\n  %s\n\n", version.c_str(), reason.c_str());
-		if (!builds.empty()) {
-			printf("  Newest available:\n");
-			for (size_t i = 0; i < builds.size() && i < 5; ++i)
-				printf("    %s  %s\n", builds[i].tag.c_str(), builds[i].when.c_str());
-			printf("\n  Force one with:  External.exe <version>\n");
+		printf("\n  switching to %s\n\n", target.c_str());
+
+		Downgrade::KillRoblox();
+
+		std::filesystem::path exe;
+		if (!Downgrade::Install(target, exe) || !Downgrade::Launch(exe)) {
+			printf("  could not launch %s.\n", target.c_str());
+			pauseLog();
+			return 1;
 		}
-		pauseLog();
-		return 1;
+
+		for (int i = 0; i < 240 && !memory->IsConnected(); ++i)
+			if (!attach()) Sleep(500);
+
+		if (!memory->IsConnected()) {
+			showLog();
+			printf("unable to attach roblox.\n");
+			pauseLog();
+			return 1;
+		}
+
+		printf("  waiting for a game to load...\n");
+		waitForGame(180);
+
+		if (!applySet(target)) {
+			showLog();
+			printf("\n  could not apply offsets for %s.\n\n", target.c_str());
+			pauseLog();
+			return 1;
+		}
+	}
+	else {
+		if (!attach()) {
+			showLog();
+			printf("unable to attach roblox.\n");
+			pauseLog();
+			return 1;
+		}
+		if (!validate()) {
+			showLog();
+			printf("\n  offsets resolved but the chain does not validate.\n\n");
+			pauseLog();
+			return 1;
+		}
+		if (Offsets::CacheResolved(target)) printf("[offsets] cached %s\n", target.c_str());
 	}
 
 	if (!init()) {
@@ -269,7 +385,8 @@ std::int32_t main(int argc, char** argv)
 	if (cfg.consoleOpen) {
 		showLog();
 		clearLog();
-		printf("[+] attached\n[*] press right shift to toggle the menu\n\n");
+		printf("[+] attached to %s\n[*] press right shift to toggle the menu\n\n",
+			Offsets::AppliedVersion.c_str());
 	}
 
 	OverlayWindow overlay;
@@ -298,7 +415,7 @@ std::int32_t main(int argc, char** argv)
 		}
 
 		if (Globals::renderEngine.Addr == 0 || Globals::players.Addr == 0 || Globals::localPlayer.Addr == 0) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			Sleep(50);
 			continue;
 		}
 
@@ -308,18 +425,13 @@ std::int32_t main(int argc, char** argv)
 		overlay.BeginFrame();
 
 		ImDrawList* drawList = ImGui::GetBackgroundDrawList();
-
-		// one camera read for the whole frame, shared by every projection in it
 		W2S::Capture();
-
 		PlayerCache::updateplayers();
-
 		Fly::Update();
 
 		const auto viewMatrix = Globals::renderEngine.GetViewMat();
 
 		Visuals::RenderESP(drawList, viewMatrix);
-
 		Aimbot::RunAimbot(viewMatrix);
 		Aimbot::RunTrigger(viewMatrix);
 		Test::Run(viewMatrix);
@@ -327,7 +439,6 @@ std::int32_t main(int argc, char** argv)
 		QueryPerformanceCounter(&q1);
 
 		overlay.RenderMenu();
-
 		overlay.EndFrame();
 
 		QueryPerformanceCounter(&q2);
@@ -345,8 +456,6 @@ std::int32_t main(int argc, char** argv)
 			const double spent = std::chrono::duration<double>(
 				std::chrono::steady_clock::now() - frameStart).count();
 			if (spent >= frameBudget) break;
-			// sleep the bulk of the wait and spin only the last stretch, so the
-			// loop is not burning a core for the whole interval
 			if (frameBudget - spent > 0.0015) Sleep(1);
 			else Sleep(0);
 		}

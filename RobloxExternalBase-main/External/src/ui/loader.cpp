@@ -412,8 +412,10 @@ namespace Loader
 
         if (m_page == Page::Login) DrawLogin(a);
         else if (m_page == Page::Home) { DrawTopBar(a); DrawHome(a); }
-        else { DrawTopBar(a); DrawSettings(a); }
+        else if (m_page == Page::Settings) { DrawTopBar(a); DrawSettings(a); }
+        else DrawOutdated(a);
 
+        if (m_page != Page::Outdated)
         {
             ImGui::SetCursorScreenPos(ImVec2(W - kMargin, 26));
             ImGui::InvisibleButton("##x", ImVec2(18, 18));
@@ -427,6 +429,118 @@ namespace Loader
         }
 
         ImGui::End();
+    }
+
+    void LoaderWindow::DrawOutdated(float a)
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        const float W = io.DisplaySize.x;
+        const float H = io.DisplaySize.y;
+        auto* dl = ImGui::GetWindowDrawList();
+
+        if (m_logo && a > 0.0f)
+        {
+            const float hs = 42.0f;
+            dl->AddImage((ImTextureID)m_logo, ImVec2(kMargin + 6, 30),
+                ImVec2(kMargin + 6 + hs * m_logoAspect, 30 + hs),
+                ImVec2(0, 0), ImVec2(1, 1), Brand::U32(Brand::Cream));
+        }
+
+        dl->AddText(m_fBig, 30.0f, ImVec2(kMargin, 96), Brand::U32(Brand::Cream), "client outdated");
+
+        const float fw = W - kMargin * 2.0f;
+        const float fx = kMargin;
+
+        if (m_state == VersionState::NeedsDowngrade)
+        {
+            dl->AddText(m_fText, 15.0f, ImVec2(fx, 146), Brand::U32(Brand::CreamDim),
+                "your client is on a version with no offsets.");
+            dl->AddText(m_fText, 15.0f, ImVec2(fx, 170), Brand::U32(Brand::CreamDim),
+                "cosmic can downgrade to a supported build and continue.");
+
+            {
+                const float y = 210.0f;
+                dl->AddRectFilled(ImVec2(fx, y), ImVec2(fx + fw, y + 62), Brand::U32(Brand::Card), 10.0f);
+                dl->AddRect(ImVec2(fx + 0.5f, y + 0.5f), ImVec2(fx + fw - 0.5f, y + 61.5f),
+                    Brand::U32(Brand::CardEdge), 10.0f, 0, 1.0f);
+
+                dl->AddText(m_fText, 13.0f, ImVec2(fx + 16, y + 12), Brand::U32(Brand::CreamDim), "downgrade target");
+                dl->AddText(m_fMid, 17.0f, ImVec2(fx + 16, y + 32), Brand::U32(Brand::Cream), m_tag.c_str());
+            }
+
+            dl->AddText(m_fText, 13.0f, ImVec2(fx, 288), Brand::U32(Brand::CreamDim),
+                "roblox will be closed and the older build launched.");
+
+            {
+                const float y = 322.0f;
+                ImGui::SetCursorScreenPos(ImVec2(fx, y));
+                const bool yes = ImGui::InvisibleButton("##yes", ImVec2(236.0f, 54.0f));
+                const bool yesHot = ImGui::IsItemHovered();
+                const ImVec2 p = ImGui::GetItemRectMin();
+                const ImVec2 q = ImGui::GetItemRectMax();
+                dl->AddRectFilled(p, q, Brand::U32(yesHot ? ImVec4(1, 1, 1, 1) : Brand::Cream), 27.0f);
+
+                const char* lbl = "Downgrade and continue";
+                const ImVec2 ts = m_fText->CalcTextSizeA(15.0f, FLT_MAX, 0.0f, lbl);
+                dl->AddText(m_fText, 15.0f, ImVec2(p.x + (q.x - p.x - ts.x) * 0.5f, p.y + 18.0f),
+                    Brand::U32(Brand::Bg), lbl);
+
+                if (yesHot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (yes) { m_wantsDowngrade = true; m_loaded = true; }
+
+                ImGui::SetCursorScreenPos(ImVec2(fx + 252, y));
+                const bool no = ImGui::InvisibleButton("##no", ImVec2(168.0f, 54.0f));
+                const bool noHot = ImGui::IsItemHovered();
+                const ImVec2 np = ImGui::GetItemRectMin();
+                const ImVec2 nq = ImGui::GetItemRectMax();
+
+                if (noHot) dl->AddRectFilled(np, nq, Brand::U32(Brand::Cream, 0.08f), 27.0f);
+                dl->AddRect(np, nq, Brand::U32(noHot ? Brand::LineHot : Brand::Line), 27.0f, 0, 1.0f);
+
+                const char* nl = "Exit";
+                const ImVec2 nts = m_fText->CalcTextSizeA(15.0f, FLT_MAX, 0.0f, nl);
+                dl->AddText(m_fText, 15.0f, ImVec2(np.x + (nq.x - np.x - nts.x) * 0.5f, np.y + 18.0f),
+                    Brand::U32(Brand::Cream), nl);
+
+                if (noHot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (no) m_running = false;
+            }
+        }
+        else
+        {
+            dl->AddText(m_fText, 15.0f, ImVec2(fx, 146), Brand::U32(Brand::CreamDim),
+                "no offsets are available for your client.");
+
+            if (!m_reason.empty())
+            {
+                float y = 178.0f;
+                dl->AddText(m_fText, 13.0f, ImVec2(fx, y), Brand::U32(Brand::Danger), m_reason.c_str());
+                y += 24.0f;
+
+                if (!m_cfg.autoDowngrade)
+                    dl->AddText(m_fText, 13.0f, ImVec2(fx, y), Brand::U32(Brand::CreamDim),
+                        "auto downgrade is off - enable it in settings.");
+            }
+
+            ImGui::SetCursorScreenPos(ImVec2(fx, 322));
+            const bool exit = ImGui::InvisibleButton("##exit", ImVec2(168.0f, 54.0f));
+            const bool hot = ImGui::IsItemHovered();
+            const ImVec2 p = ImGui::GetItemRectMin();
+            const ImVec2 q = ImGui::GetItemRectMax();
+
+            if (hot) dl->AddRectFilled(p, q, Brand::U32(Brand::Cream, 0.08f), 27.0f);
+            dl->AddRect(p, q, Brand::U32(hot ? Brand::LineHot : Brand::Line), 27.0f, 0, 1.0f);
+
+            const char* lbl = "Exit";
+            const ImVec2 ts = m_fText->CalcTextSizeA(15.0f, FLT_MAX, 0.0f, lbl);
+            dl->AddText(m_fText, 15.0f, ImVec2(p.x + (q.x - p.x - ts.x) * 0.5f, p.y + 18.0f),
+                Brand::U32(Brand::Cream), lbl);
+
+            if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (exit) m_running = false;
+        }
+
+        dl->AddText(m_fText, 13.0f, ImVec2(kMargin, H - 28), Brand::U32(Brand::CreamDim), "1.5.0");
     }
 
     void LoaderWindow::DrawLogin(float a)
@@ -537,7 +651,7 @@ namespace Loader
             }
         }
 
-        dl->AddText(m_fText, 13.0f, ImVec2(kMargin, H - 28), Brand::U32(Brand::CreamDim), "1.4.2");
+        dl->AddText(m_fText, 13.0f, ImVec2(kMargin, H - 28), Brand::U32(Brand::CreamDim), "1.5.0");
     }
 
     void LoaderWindow::DrawTopBar(float a)
@@ -735,7 +849,7 @@ namespace Loader
             if (hot && !dis) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
 
-        dl->AddText(m_fText, 13.0f, ImVec2(kMargin, H - 28), Brand::U32(Brand::CreamDim), "1.4.2");
+        dl->AddText(m_fText, 13.0f, ImVec2(kMargin, H - 28), Brand::U32(Brand::CreamDim), "1.5.0");
     }
 
     void LoaderWindow::DrawSettings(float a)
@@ -777,8 +891,9 @@ namespace Loader
         toggle("Stream proof", "hide the menu from OBS and Discord capture", m_cfg.streamProof, 278);
         toggle("Keep console open", "leave the debug log visible behind the overlay", m_cfg.consoleOpen, 350);
         toggle("Close on launch", "shut the loader once the overlay starts", m_cfg.closeOnLaunch, 422);
+        toggle("Auto downgrade", "offer an older client when yours has no offsets", m_cfg.autoDowngrade, 494);
 
-        dl->AddText(m_fText, 13.0f, ImVec2(kMargin, H - 28), Brand::U32(Brand::CreamDim), "1.4.2");
+        dl->AddText(m_fText, 13.0f, ImVec2(kMargin, H - 28), Brand::U32(Brand::CreamDim), "1.5.0");
     }
 
     void LoaderWindow::Submit()
@@ -800,8 +915,9 @@ namespace Loader
         const std::string u = m_user;
         const std::string k = m_key;
         Verifier v = m_verify;
+        Resolver r = m_resolve;
 
-        std::thread([this, u, k, v]()
+        std::thread([this, u, k, v, r]()
             {
                 std::string err;
                 const bool ok = v ? v(u, k, err) : true;
@@ -814,10 +930,19 @@ namespace Loader
                     m_cfg.pass = Config::Protect(k);
                     Config::Save(m_cfg);
 
+                    std::string tag, why;
+                    const VersionState st = r ? r(tag, why) : VersionState::Ok;
+
+                    m_tag = tag;
+                    m_reason = why;
+                    m_state = st;
+
                     m_result = 1;
-                    m_pendingW = 880;
-                    m_pendingH = 620;
-                    m_page = Page::Home;
+                    m_pendingW = 700;
+                    m_pendingH = 420;
+
+                    if (st == VersionState::Ok) { m_page = Page::Home; m_pendingW = 880; m_pendingH = 620; }
+                    else m_page = Page::Outdated;
                 }
                 else
                 {
@@ -852,7 +977,7 @@ namespace Loader
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
             {
                 TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                DispatchMessage(&msg);
                 if (msg.message == WM_QUIT) m_running = false;
             }
 

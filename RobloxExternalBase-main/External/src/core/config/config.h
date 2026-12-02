@@ -12,7 +12,7 @@
 
 namespace Config
 {
-    inline constexpr int kSchema = 2;
+    inline constexpr int kSchema = 3;
 
     struct Data
     {
@@ -29,6 +29,9 @@ namespace Config
         bool streamProof = false;
         bool consoleOpen = false;
         bool closeOnLaunch = true;
+
+        bool autoOffsets = true;
+        bool autoDowngrade = true;
 
         bool armed = false;
     };
@@ -258,6 +261,8 @@ namespace Config
         Flag(raw, "streamProof", out.streamProof);
         Flag(raw, "consoleOpen", out.consoleOpen);
         Flag(raw, "closeOnLaunch", out.closeOnLaunch);
+        Flag(raw, "autoOffsets", out.autoOffsets);
+        Flag(raw, "autoDowngrade", out.autoDowngrade);
 
         return true;
     }
@@ -289,6 +294,8 @@ namespace Config
         s += std::string("  \"streamProof\": ") + (d.streamProof ? "true" : "false") + ",\n";
         s += std::string("  \"consoleOpen\": ") + (d.consoleOpen ? "true" : "false") + ",\n";
         s += std::string("  \"closeOnLaunch\": ") + (d.closeOnLaunch ? "true" : "false") + ",\n";
+        s += std::string("  \"autoOffsets\": ") + (d.autoOffsets ? "true" : "false") + ",\n";
+        s += std::string("  \"autoDowngrade\": ") + (d.autoDowngrade ? "true" : "false") + ",\n";
         s += std::string("  \"armed\": ") + (d.armed ? "true" : "false") + "\n";
         s += "}\n";
 

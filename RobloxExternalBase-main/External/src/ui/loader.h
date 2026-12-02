@@ -15,19 +15,24 @@ namespace Loader
         const std::string& key,
         std::string& error)>;
 
-    enum class Page { Login, Home, Settings };
+    enum class VersionState { Ok, NeedsDowngrade, Unavailable };
+    using Resolver = std::function<VersionState(std::string& tag, std::string& reason)>;
+
+    enum class Page { Login, Home, Settings, Outdated };
 
     class LoaderWindow
     {
     public:
         void SetVerifier(Verifier v) { m_verify = std::move(v); }
+        void SetResolver(Resolver r) { m_resolve = std::move(r); }
 
         bool Initialize();
         bool RunBlocking();
         void Close() { m_running = false; }
 
         const std::string& Username() const { return m_userStr; }
-        int SelectedGame() const { return m_selected; }
+        const std::string& DowngradeTag() const { return m_tag; }
+        bool WantsDowngrade() const { return m_wantsDowngrade; }
 
     private:
         static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -43,13 +48,21 @@ namespace Loader
         void DrawTopBar(float a);
         void DrawHome(float a);
         void DrawSettings(float a);
+        void DrawOutdated(float a);
         void Submit();
 
         Verifier m_verify;
+        Resolver m_resolve;
+
         HWND m_hwnd = nullptr;
         bool m_running = true;
         bool m_loaded = false;
         bool m_auto = false;
+
+        VersionState m_state = VersionState::Ok;
+        std::string m_tag;
+        std::string m_reason;
+        bool m_wantsDowngrade = false;
 
         ID3D11Device* m_dev = nullptr;
         ID3D11DeviceContext* m_ctx = nullptr;

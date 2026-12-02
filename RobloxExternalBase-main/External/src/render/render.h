@@ -26,6 +26,7 @@
 #include "../../src/sdk/offsets.h"
 #include "../../src/sdk/offsets_remote.h"
 #include "../../src/sdk/structs.h"
+#include "../../src/sdk/humanoid_read.h"
 #include "../../src/sdk/w2s.h"
 
 #pragma comment(lib, "d3d11.lib")
@@ -868,8 +869,7 @@ public:
                     ImGui::SetNextItemWidth(-1);
                     ImGui::SliderFloat("##ws", &variables::Local::walkSpeed, 16.0f, 200.0f, "Speed  %.0f");
                     if (humanoid.Addr != 0) {
-                        auto data = memory->read<Structs::Humanoid>(humanoid.Addr);
-                        ImGui::TextDisabled("current  %.2f", data.Walkspeed);
+                        ImGui::TextDisabled("current  %.2f", RBX::GetWalkSpeed(humanoid));
                     }
                     else ImGui::TextDisabled("current  n/a");
 
@@ -879,8 +879,7 @@ public:
                     ImGui::SetNextItemWidth(-1);
                     ImGui::SliderFloat("##jp", &variables::Local::jumpPower, 50.0f, 200.0f, "Jump  %.0f");
                     if (humanoid.Addr != 0) {
-                        auto data = memory->read<Structs::Humanoid>(humanoid.Addr);
-                        ImGui::TextDisabled("current  %.2f", data.JumpPower);
+                        ImGui::TextDisabled("current  %.2f", RBX::GetJumpPower(humanoid));
                     }
                     else ImGui::TextDisabled("current  n/a");
 

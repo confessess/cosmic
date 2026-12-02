@@ -57,6 +57,12 @@
     <ClCompile Include="src\ui\loader.cpp">
       <Filter>Fichiers sources</Filter>
     </ClCompile>
+    <ClCompile Include="src\sdk\builds.cpp">
+      <Filter>Fichiers sources</Filter>
+    </ClCompile>
+    <ClCompile Include="src\core\downgrade\downgrade.cpp">
+      <Filter>Fichiers sources</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\memory\memory.h">
@@ -167,10 +173,22 @@
     <ClInclude Include="src\core\features\local\fly.h">
       <Filter>Fichiers d%27en-tête</Filter>
     </ClInclude>
+    <ClInclude Include="src\sdk\builds.h">
+      <Filter>Fichiers d%27en-tête</Filter>
+    </ClInclude>
+    <ClInclude Include="src\sdk\humanoid_read.h">
+      <Filter>Fichiers d%27en-tête</Filter>
+    </ClInclude>
+    <ClInclude Include="src\core\downgrade\downgrade.h">
+      <Filter>Fichiers d%27en-tête</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Masm Include="src\memory\luck.asm">
       <Filter>Fichiers sources</Filter>
     </Masm>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="builds.json" />
   </ItemGroup>
 </Project>

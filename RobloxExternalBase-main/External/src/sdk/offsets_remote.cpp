@@ -1,11 +1,16 @@
 #include "offsets_remote.h"
 #include "offsets.h"
+#include "builds.h"
 
 #include <windows.h>
 #include <winhttp.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -15,11 +20,26 @@
 
 namespace {
 
-    struct Entry { const char* name; uintptr_t* ptr; };
+    struct Alias { const char* from; const char* to; };
 
-    std::vector<Entry>& registry() {
-        static std::vector<Entry> r = [] {
-            std::vector<Entry> e;
+    const Alias aliases[] = {
+        { "Humanoid::WalkSpeed",      "Humanoid::Walkspeed" },
+        { "Humanoid::WalkSpeedCheck", "Humanoid::WalkspeedCheck" },
+        { "Instance::Children",       "Instance::ChildrenStart" },
+        { "Player::Character",        "Player::ModelInstance" },
+        { "Players::LocalPlayer",     "Player::LocalPlayer" },
+        { "Primitive::CFrame",        "Primitive::Rotation" },
+        { "BasePart::CFrame",         "Primitive::Rotation" },
+        { "BasePart::Position",       "Primitive::Position" },
+        { "BasePart::Size",           "Primitive::Size" },
+        { "DataModel::CurrentCamera", "Workspace::CurrentCamera" },
+    };
+
+    constexpr int kMinFields = 20;
+
+    std::vector<Offsets::Entry>& registry() {
+        static std::vector<Offsets::Entry> r = [] {
+            std::vector<Offsets::Entry> e;
             auto add = [&](const char* n, uintptr_t* p) { e.push_back({ n, p }); };
 
             add("FakeDataModel::Pointer", &Offsets::FakeDataModel::Pointer);
@@ -77,6 +97,12 @@ namespace {
         return r;
     }
 
+    void recordResolved(const std::unordered_set<std::string>& filled) {
+        Offsets::ResolvedNames.clear();
+        for (auto& e : registry())
+            if (filled.count(e.name)) Offsets::ResolvedNames.push_back(e.name);
+    }
+
     bool httpGet(const std::wstring& url, std::string& out) {
         auto sp = url.find(L"://");
         if (sp == std::wstring::npos) return false;
@@ -87,7 +113,7 @@ namespace {
         std::wstring host = rest.substr(0, slash);
         std::wstring path = rest.substr(slash);
 
-        HINTERNET s = WinHttpOpen(L"rbx-ext/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        HINTERNET s = WinHttpOpen(L"cosmic/1.6", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!s) return false;
         HINTERNET c = WinHttpConnect(s, host.c_str(),
@@ -112,6 +138,18 @@ namespace {
         return !out.empty();
     }
 
+    bool readTextFile(const std::string& p, std::string& out) {
+        HANDLE h = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
+            out.append(buf, got);
+        CloseHandle(h);
+        return !out.empty();
+    }
+
     std::string trim(const std::string& v) {
         auto a = v.find_first_not_of(" \t\r\n");
         if (a == std::string::npos) return {};
@@ -119,20 +157,9 @@ namespace {
         return v.substr(a, b - a + 1);
     }
 
-    struct Alias { const char* from; const char* to; };
-
-    const Alias mur4Aliases[] = {
-        { "Humanoid::WalkSpeed",  "Humanoid::Walkspeed" },
-        { "Instance::Name",       "Instance::NameContainer" },
-        { "Instance::Children",   "Instance::ChildrenStart" },
-        { "Player::Character",    "Player::ModelInstance" },
-        { "Players::LocalPlayer", "Player::LocalPlayer" },
-        { "Primitive::CFrame",    "Primitive::Rotation" },
-    };
-
-    std::string remap(const std::string& full, const Alias* aliases, size_t count) {
-        for (size_t i = 0; i < count; ++i)
-            if (full == aliases[i].from) return aliases[i].to;
+    std::string remap(const std::string& full) {
+        for (const auto& a : aliases)
+            if (full == a.from) return a.to;
         return full;
     }
 
@@ -187,6 +214,7 @@ namespace {
             if (full.empty()) continue;
             full += "::";
             full += field;
+            full = remap(full);
 
             if (!filled.insert(full).second) continue;
             if (auto it = lookup.find(full); it != lookup.end()) {
@@ -227,8 +255,7 @@ namespace {
             catch (...) { continue; }
             if (!value) continue;
 
-            const std::string full =
-                remap(cls + "::" + key, mur4Aliases, sizeof(mur4Aliases) / sizeof(Alias));
+            const std::string full = remap(cls + "::" + key);
             if (!filled.insert(full).second) continue;
             if (auto it = lookup.find(full); it != lookup.end()) {
                 *it->second = value;
@@ -256,9 +283,129 @@ namespace {
         out.push_back({ tag, when,{ url } });
     }
 
-} // namespace
+    int64_t parseWhen(const std::string& s) {
+        if (s.size() < 19) return 0;
+        std::tm tm{};
+        std::istringstream in(s.substr(0, 19));
+        in >> std::get_time(&tm, "%Y-%m-%d %H:%M:%S");
+        if (in.fail()) return 0;
+        return static_cast<int64_t>(_mkgmtime(&tm));
+    }
+
+    int applyBuild(const std::string& tag, const std::vector<std::string>& urls,
+        std::unordered_map<std::string, uintptr_t*>& lookup,
+        std::unordered_set<std::string>& filled) {
+
+        int total = 0;
+        std::vector<std::string> all(urls);
+
+        const char* directTemplates[] = {
+            "https://offsets.imtheo.lol/version-%s/offsets.hpp",
+            "https://mur4offsets.github.io/offsets_%s.json",
+        };
+        for (const char* tpl : directTemplates) {
+            std::string url = tpl;
+            url.replace(url.find("%s"), 2, tag);
+            if (std::find(all.begin(), all.end(), url) == all.end()) all.push_back(url);
+        }
+
+        for (const auto& url : all) {
+            std::string body;
+            if (!httpGet(std::wstring(url.begin(), url.end()), body)) {
+                printf("[offsets] %s: unreachable\n", url.c_str());
+                continue;
+            }
+            if (body.find(tag) == std::string::npos) {
+                printf("[offsets] %s: wrong build\n", url.c_str());
+                continue;
+            }
+            const bool json = url.size() > 5 && url.compare(url.size() - 5, 5, ".json") == 0;
+            const int n = json ? applyJson(body, lookup, filled) : applyDump(body, lookup, filled);
+            printf("[offsets] %s: +%d\n", url.c_str(), n);
+            total += n;
+        }
+        return total;
+    }
+
+}
 
 namespace Offsets {
+
+    const std::vector<Entry>& Registry() { return registry(); }
+
+    int ApplyLocalDump(const std::string& dir, std::string& reason) {
+        std::unordered_map<std::string, uintptr_t*> lookup;
+        for (auto& e : registry()) lookup[e.name] = e.ptr;
+
+        std::unordered_set<std::string> filled;
+        int total = 0;
+
+        for (const char* name : { "Offsets.hpp", "Offsets.json", "OffsetsHex.json" }) {
+            std::string body;
+            if (!readTextFile(dir + name, body)) continue;
+            const bool json = std::string(name).find(".json") != std::string::npos;
+            const int n = json ? applyJson(body, lookup, filled) : applyDump(body, lookup, filled);
+            printf("[offsets] local %s: +%d\n", name, n);
+            total += n;
+        }
+
+        if (!total) reason = "no readable dump in " + dir;
+        recordResolved(filled);
+        return total;
+    }
+
+    bool CacheResolved(const std::string& tag) {
+        if (ResolvedNames.empty()) return false;
+
+        std::error_code ec;
+        const auto root = Builds::OffsetsRoot() / tag;
+        std::filesystem::create_directories(root, ec);
+        if (ec) return false;
+
+        std::unordered_map<std::string, uintptr_t*> lookup;
+        for (auto& e : registry()) lookup[e.name] = e.ptr;
+
+        std::string out = "#pragma once\n#include <cstdint>\nnamespace Offsets {\n";
+        std::string ns;
+
+        for (auto& name : ResolvedNames) {
+            auto it = lookup.find(name);
+            if (it == lookup.end()) continue;
+
+            const auto sep = name.rfind("::");
+            if (sep == std::string::npos) continue;
+
+            const auto cls = name.substr(0, sep);
+            const auto field = name.substr(sep + 2);
+
+            if (cls != ns) {
+                if (!ns.empty()) out += "    }\n";
+                out += "    namespace " + cls + " {\n";
+                ns = cls;
+            }
+
+            char line[128];
+            std::snprintf(line, sizeof(line), "        inline uintptr_t %s = 0x%llx;\n",
+                field.c_str(), static_cast<unsigned long long>(*it->second));
+            out += line;
+        }
+        if (!ns.empty()) out += "    }\n";
+        out += "}\n";
+
+        const auto file = root / "Offsets.hpp";
+        HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        DWORD put = 0;
+        const bool ok = WriteFile(h, out.data(), DWORD(out.size()), &put, nullptr) != 0;
+        CloseHandle(h);
+        if (!ok) return false;
+
+        Builds::Touch(tag);
+        Builds::Trim(3, tag);
+        return true;
+    }
 
     std::vector<Build> CollectVersions() {
         std::vector<Build> out;
@@ -300,61 +447,51 @@ namespace Offsets {
     }
 
     int RefreshFromRemote(const std::string& clientVersion, const std::vector<Build>& builds,
-        std::string& reason) {
+        std::string& reason, bool allowFallback, int64_t clientBuildTime) {
+
         std::unordered_map<std::string, uintptr_t*> lookup;
         for (auto& e : registry()) lookup[e.name] = e.ptr;
 
         std::unordered_set<std::string> filled;
         int total = 0;
 
-        // Direct hits for this exact build, no index needed.
-        const char* directTemplates[] = {
-            "https://offsets.imtheo.lol/version-%s/offsets.hpp",
-            "https://mur4offsets.github.io/offsets_%s.json",
-        };
+        AppliedVersion.clear();
+        RolledBack = false;
 
-        for (const char* tpl : directTemplates) {
-            std::string url = tpl;
-            url.replace(url.find("%s"), 2, clientVersion);
+        for (const auto& b : builds)
+            if (b.tag == clientVersion)
+                total += applyBuild(b.tag, b.urls, lookup, filled);
 
-            std::string body;
-            if (!httpGet(std::wstring(url.begin(), url.end()), body)) {
-                printf("[offsets] %s: unreachable\n", url.c_str());
-                continue;
+        if (total) AppliedVersion = clientVersion;
+
+        if (total < kMinFields && allowFallback) {
+            struct Cand { std::string tag; std::vector<std::string> urls; int64_t delta; };
+            std::vector<Cand> cands;
+            cands.reserve(builds.size());
+
+            for (const auto& b : builds) {
+                if (b.tag == clientVersion) continue;
+                const int64_t when = parseWhen(b.when);
+                const int64_t delta = (when && clientBuildTime)
+                    ? std::llabs(when - clientBuildTime)
+                    : INT64_MAX;
+                cands.push_back({ b.tag, b.urls, delta });
             }
-            if (body.find(clientVersion) == std::string::npos) {
-                printf("[offsets] %s: wrong build\n", url.c_str());
-                continue;
-            }
 
-            const bool json = url.size() > 5 && url.compare(url.size() - 5, 5, ".json") == 0;
-            const int n = json ? applyJson(body, lookup, filled) : applyDump(body, lookup, filled);
-            printf("[offsets] %s: +%d\n", url.c_str(), n);
-            total += n;
-        }
+            std::stable_sort(cands.begin(), cands.end(),
+                [](const Cand& a, const Cand& b) { return a.delta < b.delta; });
 
-        for (const auto& b : builds) {
-            if (b.tag != clientVersion) continue;
-
-            for (const auto& url : b.urls) {
-                std::string body;
-                if (!httpGet(std::wstring(url.begin(), url.end()), body)) {
-                    printf("[offsets] %s: unreachable\n", url.c_str());
-                    continue;
-                }
-                if (body.find(clientVersion) == std::string::npos) {
-                    printf("[offsets] %s: wrong build\n", url.c_str());
-                    continue;
-                }
-
-                const bool json = url.size() > 5 && url.compare(url.size() - 5, 5, ".json") == 0;
-                const int n = json ? applyJson(body, lookup, filled) : applyDump(body, lookup, filled);
-                printf("[offsets] %s: +%d\n", url.c_str(), n);
+            constexpr size_t kMaxCandidates = 6;
+            for (size_t i = 0; i < cands.size() && i < kMaxCandidates && total < kMinFields; ++i) {
+                const int n = applyBuild(cands[i].tag, cands[i].urls, lookup, filled);
+                if (!n) continue;
+                printf("[offsets] fallback -> %s (+%d)\n", cands[i].tag.c_str(), n);
                 total += n;
+                AppliedVersion = cands[i].tag;
+                RolledBack = true;
             }
         }
 
-        // Fields no source supplies for this build, from theo's dump.
         auto fallback = [&](const char* name, uintptr_t value) {
             if (filled.count(name)) return;
             auto it = lookup.find(name);
@@ -366,26 +503,27 @@ namespace Offsets {
 
         fallback("DataModel::ScriptContext", 0x440);
         fallback("Instance::Name", 0x0);
-        fallback("Player::Team", 0x2e0);
-        fallback("Player::DisplayName", 0x120);
-        fallback("Player::UserId", 0xb8);
-        fallback("Humanoid::JumpPower", 0x19c);
-        fallback("Humanoid::RigType", 0x1b8);
+        fallback("Player::Team", 0x2d8);
+        fallback("Player::DisplayName", 0x138);
+        fallback("Player::UserId", 0xd0);
+        fallback("Humanoid::JumpPower", 0x1a4);
+        fallback("Humanoid::RigType", 0x1c0);
 
-        AppliedVersion = clientVersion;
         MissingFields.clear();
         for (auto& e : registry())
             if (!filled.count(e.name)) MissingFields.push_back(e.name);
 
-        if (total) {
+        recordResolved(filled);
+
+        if (total >= kMinFields) {
             ResolvedFields = total;
-            AppliedSource = clientVersion;
-            printf("[offsets] %d/%zu fields resolved\n", total, lookup.size());
+            printf("[offsets] %d/%zu fields resolved (source %s)\n",
+                total, lookup.size(), AppliedVersion.c_str());
             return total;
         }
 
         reason = "no source lists " + clientVersion;
-        return 0;
+        return total;
     }
 
-} // namespace Offsets
+}
