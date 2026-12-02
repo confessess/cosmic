@@ -14,10 +14,6 @@ namespace Perf {
 
 namespace W2S {
 
-    // The camera cframe is one contiguous block: rotation at 0xd8, position at
-    // 0xfc, which is 0xd8 + 36. One 48 byte read replaces the eleven separate
-    // reads this used to do per projected point. It is captured once per frame and
-    // every projection in that frame shares it.
     struct Snapshot
     {
         RBX::CFrame cf{};
@@ -27,8 +23,6 @@ namespace W2S {
 
     inline Snapshot g_cam;
 
-    // EnumWindows per projection was the other half of the read cost. The window
-    // only has to be found again when it goes away or a second has passed.
     inline HWND GameWindow()
     {
         static HWND hwnd = nullptr;
@@ -42,6 +36,8 @@ namespace W2S {
         return hwnd;
     }
 
+    // kept for callers that want a camera snapshot, but projection below no
+    // longer depends on it: the camera cframe offsets moved on this build
     inline bool Capture()
     {
         g_cam.valid = false;
@@ -53,13 +49,7 @@ namespace W2S {
         const float fov = memory->read<float>(Globals::camera.Addr + Offsets::Camera::FieldOfView);
 
         const RBX::Vec3 pos = cf.GetPosition();
-        const RBX::Vec3 right = cf.GetRightVector();
-
         if (!std::isfinite(pos.X) || !std::isfinite(pos.Y) || !std::isfinite(pos.Z)) return false;
-        if (!std::isfinite(fov) || fov <= 0.0f) return false;
-
-        const float rl = sqrtf(right.X * right.X + right.Y * right.Y + right.Z * right.Z);
-        if (!std::isfinite(rl) || rl < 0.5f || rl > 1.5f) return false;
 
         g_cam.cf = cf;
         g_cam.fov = fov;
@@ -67,44 +57,27 @@ namespace W2S {
         return true;
     }
 
-    inline bool WorldToScreen(const RBX::Vec3& worldPos, const RBX::Mat4& viewMatrix,
+    // row-major view-projection: translation sits in [3]/[7]/[11], the w row in
+    // [12..15]. same convention RenderEngine::WorldToViewport already uses
+    inline bool WorldToScreen(const RBX::Vec3& worldPos, const RBX::Mat4& m,
         const RBX::Vec2& dimensions, RBX::Vec2& screen) {
-        (void)viewMatrix;
-
-        // falls back to capturing inline, so a caller outside the frame order
-        // still gets a correct projection instead of nothing
-        if (!g_cam.valid && !Capture()) return false;
 
         const float screenW = dimensions.X;
         const float screenH = dimensions.Y;
         if (screenW <= 0.0f || screenH <= 0.0f) return false;
 
-        // Roblox stores FieldOfView in degrees; accept either unit.
-        float fovRad = g_cam.fov;
-        if (fovRad > 3.2f) fovRad = fovRad * 3.14159265f / 180.0f;
-        if (!std::isfinite(fovRad) || fovRad <= 0.01f || fovRad >= 3.1f) return false;
+        const float x = worldPos.X * m.data[0] + worldPos.Y * m.data[1] + worldPos.Z * m.data[2] + m.data[3];
+        const float y = worldPos.X * m.data[4] + worldPos.Y * m.data[5] + worldPos.Z * m.data[6] + m.data[7];
+        const float w = worldPos.X * m.data[12] + worldPos.Y * m.data[13] + worldPos.Z * m.data[14] + m.data[15];
 
-        // Columns, not rows: R[0][0]=rot[0], R[1][0]=rot[3], R[2][0]=rot[6]
-        const RBX::Vec3 right = g_cam.cf.GetRightVector();
-        const RBX::Vec3 up = g_cam.cf.GetUpVector();
-        const RBX::Vec3 back = g_cam.cf.GetLookVector();
-        const RBX::Vec3 camPos = g_cam.cf.GetPosition();
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w)) return false;
+        if (w < 0.1f) return false;
 
-        const RBX::Vec3 rel{ worldPos.X - camPos.X, worldPos.Y - camPos.Y, worldPos.Z - camPos.Z };
+        const float ndcX = x / w;
+        const float ndcY = y / w;
 
-        const float camX = rel.X * right.X + rel.Y * right.Y + rel.Z * right.Z;
-        const float camY = rel.X * up.X + rel.Y * up.Y + rel.Z * up.Z;
-        const float depth = -(rel.X * back.X + rel.Y * back.Y + rel.Z * back.Z);
-
-        if (depth <= 0.5f) return false;
-
-        const float tanHalf = tanf(fovRad * 0.5f);
-        if (tanHalf <= 0.0f) return false;
-
-        const float aspect = screenW / screenH;
-
-        screen.X = (screenW * 0.5f) + (camX / (depth * tanHalf * aspect)) * (screenW * 0.5f);
-        screen.Y = (screenH * 0.5f) - (camY / (depth * tanHalf)) * (screenH * 0.5f);
+        screen.X = (screenW * 0.5f) * ndcX + (screenW * 0.5f);
+        screen.Y = -(screenH * 0.5f) * ndcY + (screenH * 0.5f);
 
         return std::isfinite(screen.X) && std::isfinite(screen.Y);
     }

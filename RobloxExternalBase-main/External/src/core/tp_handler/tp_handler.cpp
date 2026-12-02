@@ -19,6 +19,36 @@ namespace {
 		Globals::camera = RBX::RbxInstance(0);
 		Globals::localPlayer = RBX::RbxInstance(0);
 	}
+
+	// same chain main.cpp uses. the FakeDataModel static no longer points at
+	// the fake datamodel on this build, so it comes off the visual engine
+	uintptr_t findDataModel()
+	{
+		const auto base = memory->get_module_address();
+		if (!base) return 0;
+
+		const auto ve = memory->read<uintptr_t>(base + Offsets::VisualEngine::Pointer);
+		if (!ve) return 0;
+
+		const auto fdm = memory->read<uintptr_t>(ve + Offsets::VisualEngine::FakeDataModel);
+		if (!memory_t::is_valid(fdm)) return 0;
+
+		auto shaped = [](uintptr_t v) {
+			if (!memory_t::is_valid(v)) return false;
+			RBX::RbxInstance c(v);
+			return c.FindChildByClass("Workspace").Addr != 0 &&
+				c.FindChildByClass("Players").Addr != 0;
+			};
+
+		const auto direct = memory->read<uintptr_t>(fdm + Offsets::FakeDataModel::RealDataModel);
+		if (shaped(direct)) return direct;
+
+		for (uintptr_t off = 0x40; off <= 0x400; off += 8) {
+			const auto v = memory->read<uintptr_t>(fdm + off);
+			if (shaped(v)) return v;
+		}
+		return 0;
+	}
 }
 
 void Core::tp_handler::thread()
@@ -41,18 +71,9 @@ void Core::tp_handler::thread()
 			continue;
 		}
 
-		auto fakeDataModelAddr = baseAddr + Offsets::FakeDataModel::Pointer;
-		auto fakeDataModel = memory->read<uintptr_t>(fakeDataModelAddr);
-		if (!fakeDataModel) {
-			reset_globals();
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			continue;
-		}
+		auto visualEngine = memory->read<uintptr_t>(baseAddr + Offsets::VisualEngine::Pointer);
+		auto dataModelPtr = findDataModel();
 
-		auto dataModelAddr = fakeDataModel + Offsets::FakeDataModel::RealDataModel;
-		auto dataModelPtr = memory->read<uintptr_t>(dataModelAddr);
-		auto visualEngineAddr = baseAddr + Offsets::VisualEngine::Pointer;
-		auto visualEngine = memory->read<uintptr_t>(visualEngineAddr);
 		if (!dataModelPtr || !visualEngine) {
 			reset_globals();
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -63,18 +84,19 @@ void Core::tp_handler::thread()
 		Globals::renderEngine = RBX::RenderEngine(visualEngine);
 		Globals::workspace = Globals::dataModel.FindChildByClass("Workspace");
 		Globals::players = Globals::dataModel.FindChildByClass("Players");
-		Globals::camera = Globals::workspace.FindChildByClass("Camera");
 
-		if (Globals::workspace.Addr == 0 || Globals::players.Addr == 0 || Globals::camera.Addr == 0) {
+		if (Globals::workspace.Addr == 0 || Globals::players.Addr == 0) {
+			Globals::camera = RBX::RbxInstance(0);
 			Globals::localPlayer = RBX::RbxInstance(0);
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 			continue;
 		}
 
-		if (Globals::players.Addr != 0) {
-			auto localPlayerAddr = memory->read<uintptr_t>(Globals::players.Addr + Offsets::Player::LocalPlayer);
-			Globals::localPlayer = RBX::RbxInstance(localPlayerAddr);
-		}
+		Globals::camera = RBX::RbxInstance(
+			memory->read<uintptr_t>(Globals::workspace.Addr + Offsets::Workspace::CurrentCamera));
+
+		auto localPlayerAddr = memory->read<uintptr_t>(Globals::players.Addr + Offsets::Player::LocalPlayer);
+		Globals::localPlayer = RBX::RbxInstance(localPlayerAddr);
 
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}

@@ -1,15 +1,18 @@
 #include <filesystem>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <iostream>
 #include <string>
 #include <conio.h>
 #include <windows.h>
+#include <winhttp.h>
 #include <avrt.h>
 #include <thread>
 #include <chrono>
 #include <atomic>
 #include <algorithm>
+#include <unordered_set>
 #include "src/memory/memory.h"
 #include "src/sdk/offsets.h"
 #include "src/sdk/offsets_remote.h"
@@ -34,6 +37,7 @@
 #include "src/core/config/whitelist.h"
 
 #pragma comment(lib, "avrt.lib")
+#pragma comment(lib, "winhttp.lib")
 
 namespace
 {
@@ -41,9 +45,12 @@ namespace
 	constexpr const wchar_t* apptitle = L"Roblox";
 	constexpr int kMenuKey = VK_RSHIFT;
 	constexpr int kMinFields = 20;
+	constexpr int kMaxRemoteTries = 4;
 
 	HWND g_console = nullptr;
 	uintptr_t g_dmCache = 0;
+
+	std::unordered_set<std::string> g_deadZips;
 
 	struct OffSnap { uintptr_t* slot; uintptr_t value; };
 	std::vector<OffSnap> g_offSnap;
@@ -93,6 +100,44 @@ namespace
 		return Builds::OffsetsRoot() / tag;
 	}
 
+	// rbxcdn answers HEAD with 403, so this is a one-byte ranged GET. 200 or 206
+	// means the zip is still served, anything else means it is retired
+	bool zipAlive(const std::string& tag)
+	{
+		if (g_deadZips.count(tag)) return false;
+
+		const std::wstring path = L"/" + std::wstring(tag.begin(), tag.end()) + L"-RobloxPlayer.zip";
+
+		HINTERNET s = WinHttpOpen(L"cosmic/1.7", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+			WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+		if (!s) return false;
+
+		HINTERNET c = WinHttpConnect(s, L"setup.rbxcdn.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+		HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+			WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+
+		bool alive = false;
+
+		if (r) {
+			const wchar_t* hdr = L"Range: bytes=0-0\r\n";
+			if (WinHttpSendRequest(r, hdr, static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+				WinHttpReceiveResponse(r, nullptr)) {
+				DWORD code = 0;
+				DWORD len = sizeof(code);
+				if (WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+					WINHTTP_HEADER_NAME_BY_INDEX, &code, &len, WINHTTP_NO_HEADER_INDEX))
+					alive = (code == 200 || code == 206);
+			}
+		}
+
+		if (r) WinHttpCloseHandle(r);
+		if (c) WinHttpCloseHandle(c);
+		WinHttpCloseHandle(s);
+
+		if (!alive) g_deadZips.insert(tag);
+		return alive;
+	}
+
 	void snapshotOffsets()
 	{
 		for (auto& e : Offsets::Registry()) g_offSnap.push_back({ e.ptr, *e.ptr });
@@ -105,6 +150,16 @@ namespace
 		Offsets::AppliedVersion = Offsets::InstalledVersion;
 		Structs::ClientVersion = Offsets::InstalledVersion;
 		Offsets::RolledBack = false;
+	}
+
+	bool looksLikeDataModel(uintptr_t v)
+	{
+		if (!memory_t::is_valid(v)) return false;
+
+		RBX::RbxInstance c(v);
+		if (c.FindChildByClass("Workspace").Addr == 0) return false;
+		if (c.FindChildByClass("Players").Addr == 0) return false;
+		return true;
 	}
 
 	uintptr_t resolveDataModel()
@@ -120,28 +175,19 @@ namespace
 		const auto fdm = memory->read<uintptr_t>(ve + Offsets::VisualEngine::FakeDataModel);
 		if (!memory_t::is_valid(fdm)) return 0;
 
-		const auto dm = memory->read<uintptr_t>(fdm + Offsets::FakeDataModel::RealDataModel);
-		if (memory_t::is_valid(dm) &&
-			memory_t::is_valid(memory->read<uintptr_t>(dm + Offsets::Instance::ChildrenStart)) &&
-			memory_t::is_valid(memory->read<uintptr_t>(dm + Offsets::Instance::ClassDescriptor))) {
-			g_dmCache = dm;
-			return dm;
+		const auto direct = memory->read<uintptr_t>(fdm + Offsets::FakeDataModel::RealDataModel);
+		if (looksLikeDataModel(direct)) {
+			g_dmCache = direct;
+			return direct;
 		}
 
-		// fallback: walk the fake datamodel for a DataModel-shaped child
 		for (uintptr_t off = 0x40; off <= 0x400; off += 8) {
 			const auto v = memory->read<uintptr_t>(fdm + off);
-			if (!memory_t::is_valid(v)) continue;
+			if (!looksLikeDataModel(v)) continue;
 
-			if (!memory_t::is_valid(memory->read<uintptr_t>(v + Offsets::Instance::ChildrenStart))) continue;
-			if (!memory_t::is_valid(memory->read<uintptr_t>(v + Offsets::Instance::ClassDescriptor))) continue;
-
-			RBX::RbxInstance cand(v);
-			if (cand.FindChildByClass("Workspace").Addr) {
-				printf("[dm] fallback offset 0x%llx\n", (unsigned long long)off);
-				g_dmCache = v;
-				return v;
-			}
+			printf("[dm] fallback offset 0x%llx\n", (unsigned long long)off);
+			g_dmCache = v;
+			return v;
 		}
 		return 0;
 	}
@@ -155,18 +201,6 @@ namespace
 
 		const auto dm = resolveDataModel();
 		if (!dm) { printf("[validate] no datamodel\n"); return false; }
-
-		RBX::RbxInstance d(dm);
-		const auto ws = d.FindChildByClass("Workspace");
-		const auto pl = d.FindChildByClass("Players");
-		if (!ws.Addr || !pl.Addr) {
-			printf("[validate] dm=%llx workspace=%llx players=%llx\n",
-				(unsigned long long)dm, (unsigned long long)ws.Addr, (unsigned long long)pl.Addr);
-			return false;
-		}
-
-		const auto lp = memory->read<uintptr_t>(pl.Addr + Offsets::Player::LocalPlayer);
-		if (!lp) { printf("[validate] no localplayer\n"); return false; }
 
 		printf("[validate] dm=%llx ok\n", (unsigned long long)dm);
 		return true;
@@ -201,7 +235,6 @@ namespace
 
 	bool attach()
 	{
-		g_dmCache = 0;
 		if (!memory->find_process_id(app)) return false;
 		if (!memory->attach_to_process(app)) return false;
 		if (!memory->find_module_address(app)) return false;
@@ -238,7 +271,8 @@ namespace
 		Globals::renderEngine = RBX::RenderEngine(ve);
 		Globals::workspace = Globals::dataModel.FindChildByClass("Workspace");
 		Globals::players = Globals::dataModel.FindChildByClass("Players");
-		Globals::camera = Globals::workspace.FindChildByClass("Camera");
+		Globals::camera = RBX::RbxInstance(
+			memory->read<uintptr_t>(Globals::workspace.Addr + Offsets::Workspace::CurrentCamera));
 
 		const auto lp = memory->read<uintptr_t>(Globals::players.Addr + Offsets::Player::LocalPlayer);
 		Globals::localPlayer = RBX::RbxInstance(lp);
@@ -306,9 +340,7 @@ std::int32_t main(int argc, char** argv)
 		Offsets::InstalledVersion = installed;
 		snapshotOffsets();
 
-		// built-in table: this is the bootstrap, and also the normal path
-		// while the client stays on this build. Mark every field so a
-		// successful start caches the whole table to disk.
+		// 1. built-in table, when it is the build already running
 		if (Offsets::ClientVersion == installed) {
 			Offsets::AppliedVersion = installed;
 			Offsets::ResolvedNames.clear();
@@ -317,15 +349,16 @@ std::int32_t main(int argc, char** argv)
 			return Loader::VersionState::Ok;
 		}
 
-		// keep the window tidy before anything else
 		Builds::Trim(3, installed);
 
+		// 2. offsets already on disk for this exact build
 		{
 			std::string why;
 			if (Offsets::ApplyLocalDump((offsetsDir(installed).string() + "\\"), why) >= kMinFields)
 				return Loader::VersionState::Ok;
 		}
 
+		// 3. published offsets for this exact build
 		if (cfg.autoOffsets) {
 			if (Offsets::RefreshFromRemote(installed, Offsets::CollectVersions(), reason, false,
 				GetInstalledClientBuildTime()) >= kMinFields)
@@ -337,9 +370,9 @@ std::int32_t main(int argc, char** argv)
 			return Loader::VersionState::Unavailable;
 		}
 
+		// 4. a build we already stored, newest first, offsets present and zip live
 		auto paired = Builds::Load();
 
-		// already-downloaded builds first, newest first inside each group
 		std::stable_sort(paired.begin(), paired.end(),
 			[](const Builds::Entry& a, const Builds::Entry& b) {
 				const bool ac = Downgrade::Available(a.tag);
@@ -351,15 +384,39 @@ std::int32_t main(int argc, char** argv)
 		for (const auto& p : paired) {
 			if (p.tag == installed) continue;
 			if (!std::filesystem::exists(offsetsDir(p.tag) / "Offsets.hpp")) continue;
+			if (!zipAlive(p.tag)) continue;
 
 			tag = p.tag;
-			reason = Downgrade::Available(p.tag)
-				? "no offsets for " + installed
-				: "no offsets for " + installed + ", build needs downloading";
+			reason = "no offsets for " + installed + ", using stored " + p.tag;
 			return Loader::VersionState::NeedsDowngrade;
 		}
 
-		reason = "no offsets for " + installed + " and no stored build";
+		// 5. newest published build that has offsets and a live zip
+		{
+			auto remote = Offsets::CollectVersions();
+			int tried = 0;
+
+			for (const auto& b : remote) {
+				if (b.tag == installed) continue;
+				if (g_deadZips.count(b.tag)) continue;
+				if (++tried > kMaxRemoteTries) break;
+
+				if (!std::filesystem::exists(offsetsDir(b.tag) / "Offsets.hpp")) {
+					std::string why;
+					if (Offsets::RefreshFromRemote(b.tag, std::vector<Offsets::Build>{ b }, why, false, 0) < kMinFields)
+						continue;
+					if (!Offsets::CacheResolved(b.tag)) continue;
+				}
+
+				if (!zipAlive(b.tag)) continue;
+
+				tag = b.tag;
+				reason = "no offsets for " + installed + ", using " + b.tag;
+				return Loader::VersionState::NeedsDowngrade;
+			}
+		}
+
+		reason = "no offsets for " + installed + " and no build to fall back to";
 		return Loader::VersionState::Unavailable;
 		});
 
@@ -381,6 +438,15 @@ std::int32_t main(int argc, char** argv)
 		target = loader.DowngradeTag();
 
 		showLog();
+
+		// last check before roblox is closed
+		if (!zipAlive(target)) {
+			printf("\n  %s is no longer downloadable.\n  run cosmic again to pick another build.\n\n",
+				target.c_str());
+			pauseLog();
+			return 1;
+		}
+
 		printf("\n  switching to %s\n\n", target.c_str());
 
 		Downgrade::KillRoblox();
@@ -392,6 +458,7 @@ std::int32_t main(int argc, char** argv)
 			return 1;
 		}
 
+		g_dmCache = 0;
 		for (int i = 0; i < 240 && !memory->IsConnected(); ++i)
 			if (!attach()) Sleep(500);
 
@@ -403,6 +470,7 @@ std::int32_t main(int argc, char** argv)
 		}
 
 		printf("  waiting for a game to load...\n");
+		g_dmCache = 0;
 		waitForGame(180);
 
 		if (!applySet(target)) {
@@ -413,6 +481,7 @@ std::int32_t main(int argc, char** argv)
 		}
 	}
 	else {
+		g_dmCache = 0;
 		if (!attach()) {
 			showLog();
 			printf("unable to attach roblox.\n");
@@ -432,6 +501,44 @@ std::int32_t main(int argc, char** argv)
 		showLog();
 		pauseLog();
 		return 1;
+	}
+
+	{
+		const auto c = Globals::camera.Addr;
+		printf("[cam] addr=%llx fov@128=%.2f type@120=%d subject@b0=%llx\n",
+			(unsigned long long)c,
+			memory->read<float>(c + 0x128),
+			memory->read<int>(c + 0x120),
+			(unsigned long long)memory->read<uintptr_t>(c + 0xb0));
+
+		{
+			auto ch = Globals::localPlayer.GetModelRef();
+			auto hum = ch.Addr ? ch.FindChildByClass("Humanoid") : RBX::RbxInstance(0);
+			auto root = hum.Addr ? hum.GetRootPart() : RBX::RbxInstance(0);
+			if (root.Addr) {
+				const auto p = root.GetPos();
+				printf("[cam] hrp=%.1f %.1f %.1f\n", p.X, p.Y, p.Z);
+			}
+		}
+
+		for (uintptr_t o = 0x90; o <= 0x150; o += 4) {
+			const float r0 = memory->read<float>(c + o);
+			const float r1 = memory->read<float>(c + o + 4);
+			const float r2 = memory->read<float>(c + o + 8);
+			const float px = memory->read<float>(c + o + 0x24);
+			const float py = memory->read<float>(c + o + 0x28);
+			const float pz = memory->read<float>(c + o + 0x2c);
+
+			const float len = sqrtf(r0 * r0 + r1 * r1 + r2 * r2);
+			const float mag = sqrtf(px * px + py * py + pz * pz);
+
+			if (!std::isfinite(len) || !std::isfinite(mag)) continue;
+			if (fabsf(len - 1.0f) > 0.2f) continue;
+			if (mag < 1.0f || mag > 100000.0f) continue;
+
+			printf("    cframe? +0x%03llx len=%.3f pos=%.1f %.1f %.1f\n",
+				(unsigned long long)o, len, px, py, pz);
+		}
 	}
 
 	Whitelist::Load();
@@ -468,27 +575,25 @@ std::int32_t main(int argc, char** argv)
 			variables::menuOpen = !variables::menuOpen;
 		}
 
-		if (Globals::renderEngine.Addr == 0 || Globals::players.Addr == 0 || Globals::localPlayer.Addr == 0) {
-			Sleep(50);
-			continue;
-		}
-
 		LARGE_INTEGER q0{}, q1{}, q2{};
 		QueryPerformanceCounter(&q0);
 
 		overlay.BeginFrame();
 
 		ImDrawList* drawList = ImGui::GetBackgroundDrawList();
-		W2S::Capture();
-		PlayerCache::updateplayers();
-		Fly::Update();
 
-		const auto viewMatrix = Globals::renderEngine.GetViewMat();
+		if (Globals::renderEngine.Addr && Globals::players.Addr && Globals::localPlayer.Addr) {
+			W2S::Capture();
+			PlayerCache::updateplayers();
+			Fly::Update();
 
-		Visuals::RenderESP(drawList, viewMatrix);
-		Aimbot::RunAimbot(viewMatrix);
-		Aimbot::RunTrigger(viewMatrix);
-		Test::Run(viewMatrix);
+			const auto viewMatrix = Globals::renderEngine.GetViewMat();
+
+			Visuals::RenderESP(drawList, viewMatrix);
+			Aimbot::RunAimbot(viewMatrix);
+			Aimbot::RunTrigger(viewMatrix);
+			Test::Run(viewMatrix);
+		}
 
 		QueryPerformanceCounter(&q1);
 

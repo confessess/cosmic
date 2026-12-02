@@ -136,6 +136,7 @@ private:
 
     int clientX = 0, clientY = 0, clientW = 0, clientH = 0;
     bool affinityOn = false;
+    bool lastActive = false;
 
     bool BindBackBuffer() {
         if (!swapChain || !d3dDevice) return false;
@@ -511,6 +512,12 @@ public:
 
         HWND game = FindWindowW(nullptr, L"Roblox");
         const bool active = game && GetForegroundWindow() == game;
+
+        if (active != lastActive) {
+            lastActive = active;
+            printf("[ovl] active=%d hwnd=%p vis=%d\n", active ? 1 : 0,
+                (void*)windowHandle, IsWindowVisible(windowHandle) ? 1 : 0);
+        }
 
         if (!active) {
             overlay_hit::menuRect = {};
@@ -1040,7 +1047,11 @@ public:
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         }
 
-        swapChain->Present(0, (tearing && compVisual) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        const HRESULT presentHr = swapChain->Present(0, (tearing && compVisual) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        static int frameNo = 0;
+        if (++frameNo % 60 == 0)
+            printf("[ovl] present hr=0x%lx rt=%p visible=%d\n",
+                (unsigned long)presentHr, (void*)renderTarget, IsWindowVisible(windowHandle) ? 1 : 0);
     }
 
     void Cleanup() {
