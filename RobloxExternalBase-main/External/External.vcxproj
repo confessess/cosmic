@@ -80,9 +80,6 @@
     <ClInclude Include="src\ui\loader.h" />
     <ClInclude Include="src\ui\menu_skin.h" />
   </ItemGroup>
-  <ItemGroup>
-    <None Include="builds.json" />
-  </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>17.0</VCProjectVersion>
     <Keyword>Win32Proj</Keyword>

@@ -43,6 +43,7 @@ namespace
 	constexpr int kMinFields = 20;
 
 	HWND g_console = nullptr;
+	uintptr_t g_dmCache = 0;
 
 	struct OffSnap { uintptr_t* slot; uintptr_t value; };
 	std::vector<OffSnap> g_offSnap;
@@ -106,26 +107,68 @@ namespace
 		Offsets::RolledBack = false;
 	}
 
-	bool validate()
+	uintptr_t resolveDataModel()
 	{
-		const auto base = memory->get_module_address();
-		if (!base) return false;
+		if (g_dmCache) return g_dmCache;
 
-		const auto fdm = memory->read<uintptr_t>(base + Offsets::FakeDataModel::Pointer);
-		if (!fdm) return false;
+		const auto base = memory->get_module_address();
+		if (!base) return 0;
+
+		const auto ve = memory->read<uintptr_t>(base + Offsets::VisualEngine::Pointer);
+		if (!ve) return 0;
+
+		const auto fdm = memory->read<uintptr_t>(ve + Offsets::VisualEngine::FakeDataModel);
+		if (!memory_t::is_valid(fdm)) return 0;
 
 		const auto dm = memory->read<uintptr_t>(fdm + Offsets::FakeDataModel::RealDataModel);
-		if (!dm) return false;
+		if (memory_t::is_valid(dm) &&
+			memory_t::is_valid(memory->read<uintptr_t>(dm + Offsets::Instance::ChildrenStart)) &&
+			memory_t::is_valid(memory->read<uintptr_t>(dm + Offsets::Instance::ClassDescriptor))) {
+			g_dmCache = dm;
+			return dm;
+		}
 
-		if (!memory->read<uintptr_t>(base + Offsets::VisualEngine::Pointer)) return false;
+		// fallback: walk the fake datamodel for a DataModel-shaped child
+		for (uintptr_t off = 0x40; off <= 0x400; off += 8) {
+			const auto v = memory->read<uintptr_t>(fdm + off);
+			if (!memory_t::is_valid(v)) continue;
+
+			if (!memory_t::is_valid(memory->read<uintptr_t>(v + Offsets::Instance::ChildrenStart))) continue;
+			if (!memory_t::is_valid(memory->read<uintptr_t>(v + Offsets::Instance::ClassDescriptor))) continue;
+
+			RBX::RbxInstance cand(v);
+			if (cand.FindChildByClass("Workspace").Addr) {
+				printf("[dm] fallback offset 0x%llx\n", (unsigned long long)off);
+				g_dmCache = v;
+				return v;
+			}
+		}
+		return 0;
+	}
+
+	bool validate()
+	{
+		showLog();
+
+		const auto base = memory->get_module_address();
+		if (!base) { printf("[validate] no module base\n"); return false; }
+
+		const auto dm = resolveDataModel();
+		if (!dm) { printf("[validate] no datamodel\n"); return false; }
 
 		RBX::RbxInstance d(dm);
-		if (d.FindChildByClass("Workspace").Addr == 0) return false;
-
+		const auto ws = d.FindChildByClass("Workspace");
 		const auto pl = d.FindChildByClass("Players");
-		if (pl.Addr == 0) return false;
+		if (!ws.Addr || !pl.Addr) {
+			printf("[validate] dm=%llx workspace=%llx players=%llx\n",
+				(unsigned long long)dm, (unsigned long long)ws.Addr, (unsigned long long)pl.Addr);
+			return false;
+		}
 
-		if (!memory->read<uintptr_t>(pl.Addr + Offsets::Player::LocalPlayer)) return false;
+		const auto lp = memory->read<uintptr_t>(pl.Addr + Offsets::Player::LocalPlayer);
+		if (!lp) { printf("[validate] no localplayer\n"); return false; }
+
+		printf("[validate] dm=%llx ok\n", (unsigned long long)dm);
 		return true;
 	}
 
@@ -158,6 +201,7 @@ namespace
 
 	bool attach()
 	{
+		g_dmCache = 0;
 		if (!memory->find_process_id(app)) return false;
 		if (!memory->attach_to_process(app)) return false;
 		if (!memory->find_module_address(app)) return false;
@@ -184,10 +228,7 @@ namespace
 		const auto base = memory->get_module_address();
 		if (!base) return false;
 
-		const auto fdm = memory->read<uintptr_t>(base + Offsets::FakeDataModel::Pointer);
-		if (!fdm) { printf("fake datamodel pointer is null.\n"); return false; }
-
-		const auto dm = memory->read<uintptr_t>(fdm + Offsets::FakeDataModel::RealDataModel);
+		const auto dm = resolveDataModel();
 		if (!dm) { printf("datamodel pointer is null.\n"); return false; }
 
 		const auto ve = memory->read<uintptr_t>(base + Offsets::VisualEngine::Pointer);
@@ -246,6 +287,8 @@ std::int32_t main(int argc, char** argv)
 	Config::Data cfg;
 	Config::Load(cfg);
 
+	showLog();
+
 	Loader::LoaderWindow loader;
 	loader.SetVerifier([](const std::string& u, const std::string& k, std::string& err) {
 		if (Auth::Check(u, k)) return true;
@@ -262,6 +305,17 @@ std::int32_t main(int argc, char** argv)
 
 		Offsets::InstalledVersion = installed;
 		snapshotOffsets();
+
+		// built-in table: this is the bootstrap, and also the normal path
+		// while the client stays on this build. Mark every field so a
+		// successful start caches the whole table to disk.
+		if (Offsets::ClientVersion == installed) {
+			Offsets::AppliedVersion = installed;
+			Offsets::ResolvedNames.clear();
+			for (auto& e : Offsets::Registry()) Offsets::ResolvedNames.push_back(e.name);
+			printf("[offsets] built-in table for %s\n", installed.c_str());
+			return Loader::VersionState::Ok;
+		}
 
 		// keep the window tidy before anything else
 		Builds::Trim(3, installed);

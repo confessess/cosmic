@@ -188,7 +188,4 @@
       <Filter>Fichiers sources</Filter>
     </Masm>
   </ItemGroup>
-  <ItemGroup>
-    <None Include="builds.json" />
-  </ItemGroup>
 </Project>
