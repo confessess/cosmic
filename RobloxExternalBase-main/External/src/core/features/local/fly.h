@@ -6,10 +6,11 @@
 #include <cmath>
 #include <atomic>
 #include <thread>
+#include <vector>
 
-// external movement. on engage the part is hopped four studs with one absolute
-// write, which both proves the write channel and clears the floor in a single
-// step. can-collide is cleared while flying and the state machine is off
+// external movement. can-collide is cleared on every part in the character, not
+// just the root: the root already has it off, the legs are what hold you on the
+// floor. the hop happens on every engage and proves the write channel
 namespace Fly {
     enum Mode : int {
         M_VELOCITY = 0,
@@ -21,15 +22,24 @@ namespace Fly {
     inline constexpr int kStateFlying = 13;
     inline constexpr int kStateRunning = 5;
     inline constexpr float kHop = 4.0f;
+    inline constexpr int kMaxMisses = 10;
+    inline constexpr int kReassert = 10;
+    inline constexpr int kStateTick = 4;
 
     inline bool flying = false;
     inline uintptr_t prim = 0;
     inline uintptr_t humanoid = 0;
+    inline uintptr_t charAddr = 0;
 
     inline RBX::Vec3 smooth{};
     inline float hoverY = 0.0f;
     inline double lastQpc = 0.0;
     inline int appliedMode = -1;
+    inline int misses = 0;
+    inline int reassertTick = 0;
+    inline int stateTick = 0;
+
+    inline std::vector<uintptr_t> cleared;
 
     inline bool anchored = false;
     inline float savedWalk = 0.0f;
@@ -51,14 +61,14 @@ namespace Fly {
     inline bool Held(int vk) { return vk != 0 && (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
     inline void SetFlag(uintptr_t p, unsigned char bit, bool on) {
-        if (p == 0) return;
+        if (p == 0 || !memory_t::is_valid(p)) return;
         unsigned char f = memory->read<unsigned char>(p + Offsets::Primitive::Flags);
         f = on ? static_cast<unsigned char>(f | bit) : static_cast<unsigned char>(f & ~bit);
         memory->write<unsigned char>(p + Offsets::Primitive::Flags, f);
     }
 
     inline void SetState(uintptr_t h, int id) {
-        if (h == 0) return;
+        if (h == 0 || !memory_t::is_valid(h)) return;
 
         const uintptr_t sp = memory->read<uintptr_t>(h + Offsets::Humanoid::HumanoidState);
         if (!memory_t::is_valid(sp)) return;
@@ -66,29 +76,60 @@ namespace Fly {
         memory->write<int>(sp + Offsets::Humanoid::HumanoidStateID, id);
     }
 
+    inline void KillMotion(uintptr_t p) {
+        if (p == 0 || !memory_t::is_valid(p)) return;
+        memory->write<RBX::Vec3>(p + Offsets::Primitive::AssemblyLinearVelocity, RBX::Vec3{});
+        memory->write<RBX::Vec3>(p + Offsets::Primitive::AssemblyAngularVelocity, RBX::Vec3{});
+    }
+
+    inline void RestoreCleared() {
+        for (uintptr_t p : cleared) {
+            if (!memory_t::is_valid(p)) continue;
+            SetFlag(p, static_cast<unsigned char>(Offsets::PrimitiveFlags::CanCollide), true);
+            KillMotion(p);
+        }
+        cleared.clear();
+    }
+
+    // every part, not just the root. the root is already non-colliding in R15,
+    // so clearing only that left the legs welded to the floor
+    inline void ClearCollisions(RBX::RbxInstance character) {
+        for (auto& part : character.GetChildList()) {
+            const uintptr_t pr = part.GetPrimitivePtr();
+            if (pr == 0) continue;
+
+            SetFlag(pr, static_cast<unsigned char>(Offsets::PrimitiveFlags::CanCollide), false);
+            KillMotion(pr);
+
+            bool known = false;
+            for (uintptr_t e : cleared) if (e == pr) { known = true; break; }
+            if (!known) cleared.push_back(pr);
+        }
+    }
+
     inline void Writer() {
         while (writerRun.load()) {
             const uintptr_t p = wPrim.load();
             const uintptr_t h = wHum.load();
 
-            if (h) {
+            if (h && memory_t::is_valid(h)) {
                 memory->write<unsigned char>(h + Offsets::Humanoid::AutoRotate, 0);
                 memory->write<unsigned char>(h + Offsets::Humanoid::EvaluateStateMachine, 0);
                 memory->write<RBX::Vec3>(h + Offsets::Humanoid::MoveDirection, RBX::Vec3{});
                 memory->write<float>(h + Offsets::Humanoid::Walkspeed, 0.0f);
             }
 
-            if (p) {
-                SetFlag(p, static_cast<unsigned char>(Offsets::PrimitiveFlags::CanCollide), false);
-
+            if (p && memory_t::is_valid(p)) {
                 if (wMode.load() == M_VELOCITY) {
                     memory->write<RBX::Vec3>(p + Offsets::Primitive::AssemblyLinearVelocity,
                         RBX::Vec3{ vX.load(), vY.load(), vZ.load() });
                 }
                 else {
+                    // velocity first, then the transform, so the solver reads the
+                    // new position with no leftover momentum behind it
+                    KillMotion(p);
                     memory->write<RBX::Vec3>(p + Offsets::Primitive::Position,
                         RBX::Vec3{ pX.load(), pY.load(), pZ.load() });
-                    memory->write<RBX::Vec3>(p + Offsets::Primitive::AssemblyLinearVelocity, RBX::Vec3{});
                 }
             }
 
@@ -116,11 +157,14 @@ namespace Fly {
         wHum.store(0);
         StopWriter();
 
-        if (prim) {
-            SetFlag(prim, static_cast<unsigned char>(Offsets::PrimitiveFlags::CanCollide), true);
-            memory->write<RBX::Vec3>(prim + Offsets::Primitive::AssemblyLinearVelocity, RBX::Vec3{});
-        }
-        if (humanoid) {
+        // only put collisions back if these pointers still belong to the live
+        // character. after a respawn they are freed, and the read-modify-write
+        // into freed primitives is what crashed the client
+        const auto cur = PlayerCache::ResolveCharacter(Globals::localPlayer);
+        if (cur.Addr != 0 && cur.Addr == charAddr) RestoreCleared();
+        else cleared.clear();
+
+        if (humanoid && memory_t::is_valid(humanoid)) {
             memory->write<unsigned char>(humanoid + Offsets::Humanoid::EvaluateStateMachine, 1);
             memory->write<unsigned char>(humanoid + Offsets::Humanoid::AutoRotate, 1);
             memory->write<RBX::Vec3>(humanoid + Offsets::Humanoid::MoveDirection, RBX::Vec3{});
@@ -134,6 +178,10 @@ namespace Fly {
         flying = false;
         prim = 0;
         humanoid = 0;
+        charAddr = 0;
+        misses = 0;
+        reassertTick = 0;
+        stateTick = 0;
         smooth = {};
         hoverY = 0.0f;
         lastQpc = 0.0;
@@ -192,28 +240,31 @@ namespace Fly {
         return cached;
     }
 
+    // the camera cframe offsets moved on this build, so the basis comes off the
+    // view matrix instead. row 2 is the camera's -forward, row 0 is its right,
+    // and both are flattened to the horizontal plane
     inline void Basis(RBX::Vec3& look, RBX::Vec3& right) {
         look = { 0.0f, 0.0f, -1.0f };
         right = { 1.0f, 0.0f, 0.0f };
         dbgPitch = 0.0f;
 
-        if (Globals::camera.Addr != 0) {
-            const auto cf = memory->read<RBX::CFrame>(Globals::camera.Addr + Offsets::Camera::Rotation);
+        if (Globals::renderEngine.Addr != 0) {
+            const RBX::Mat4 vm = Globals::renderEngine.GetViewMat();
 
-            const RBX::Vec3 raw{ -cf.data[2], -cf.data[5], -cf.data[8] };
-            RBX::Vec3 r{ cf.data[0], 0.0f, cf.data[6] };
+            const RBX::Vec3 fwd{ -vm.data[8], -vm.data[9], -vm.data[10] };
+            const RBX::Vec3 rt{ vm.data[0], vm.data[1], vm.data[2] };
 
-            const float rawLen = std::sqrt(raw.X * raw.X + raw.Y * raw.Y + raw.Z * raw.Z);
-            const float flat = std::sqrt(raw.X * raw.X + raw.Z * raw.Z);
+            const float fLen = std::sqrt(fwd.X * fwd.X + fwd.Y * fwd.Y + fwd.Z * fwd.Z);
+            const float fFlat = std::sqrt(fwd.X * fwd.X + fwd.Z * fwd.Z);
 
-            if (std::isfinite(rawLen) && rawLen > 0.5f && std::isfinite(flat) && flat > 0.02f) {
-                look = { raw.X / flat, 0.0f, raw.Z / flat };
-                dbgPitch = raw.Y / rawLen;
-                dbgSrc = "cframe";
+            if (std::isfinite(fLen) && fLen > 0.5f && std::isfinite(fFlat) && fFlat > 0.02f) {
+                look = { fwd.X / fFlat, 0.0f, fwd.Z / fFlat };
+                dbgPitch = fwd.Y / fLen;
+                dbgSrc = "viewmatrix";
             }
 
-            const float rl = std::sqrt(r.X * r.X + r.Z * r.Z);
-            if (std::isfinite(rl) && rl > 0.5f) right = { r.X / rl, 0.0f, r.Z / rl };
+            const float rFlat = std::sqrt(rt.X * rt.X + rt.Z * rt.Z);
+            if (std::isfinite(rFlat) && rFlat > 0.5f) right = { rt.X / rFlat, 0.0f, rt.Z / rFlat };
         }
 
         if (variables::Local::flyFlip) {
@@ -231,23 +282,34 @@ namespace Fly {
         }
 
         HWND game = FindWindowW(nullptr, L"Roblox");
-        if (!game || GetForegroundWindow() != game) {
+        if (!game) {
             if (flying) Release();
             return;
         }
 
+        // losing focus stops INPUT, not the flight. releasing on focus loss let
+        // the character fall out of the world while alt-tabbed
+        const bool focused = (GetForegroundWindow() == game) || variables::menuOpen;
+
         auto character = PlayerCache::ResolveCharacter(Globals::localPlayer);
-        if (character.Addr == 0) { Release(); return; }
+        auto hum = character.Addr ? PlayerCache::FindHumanoid(character) : RBX::RbxInstance(0);
+        auto root = hum.Addr ? PlayerCache::FindRootPart(character, hum) : RBX::RbxInstance(0);
+        const uintptr_t p = root.Addr ? root.GetPrimitivePtr() : 0;
 
-        auto hum = PlayerCache::FindHumanoid(character);
-        auto root = PlayerCache::FindRootPart(character, hum);
-        if (root.Addr == 0) { Release(); return; }
+        // one bad frame must not tear the whole thing down: the writer keeps
+        // holding the last position while the pointers come back
+        if (character.Addr == 0 || hum.Addr == 0 || root.Addr == 0 || p == 0) {
+            if (++misses > kMaxMisses) { misses = 0; Release(); }
+            return;
+        }
+        misses = 0;
 
-        const uintptr_t p = root.GetPrimitivePtr();
-        if (p == 0) { Release(); return; }
+        // a respawn is a new character, not a new primitive pointer. keying the
+        // hop off the pointer made it fire on any transient read
+        const bool newChar = (character.Addr != charAddr);
+        const bool respawned = newChar || (p != prim);
 
-        const bool respawned = (p != prim);
-
+        if (newChar) charAddr = character.Addr;
         prim = p;
         humanoid = hum.Addr;
 
@@ -266,15 +328,33 @@ namespace Fly {
                 }
             }
 
+            // a new character means the old list is freed memory, so it is
+            // dropped rather than restored. every engage re-clears, otherwise a
+            // toggle off/on left collisions restored and nothing holding you up
+            if (newChar) cleared.clear();
+            ClearCollisions(character);
+
+            reassertTick = 0;
+            stateTick = 0;
+
             RBX::Vec3 start = memory->read<RBX::Vec3>(prim + Offsets::Primitive::Position);
             if (std::isfinite(start.X) && std::isfinite(start.Y) && std::isfinite(start.Z)) {
-                // one big absolute write. clears the floor in a single step and
-                // makes it obvious whether the channel works at all
+                // always hop, so a re-engage from under the floor gets out again
                 start.Y += kHop;
                 memory->write<RBX::Vec3>(prim + Offsets::Primitive::Position, start);
             }
 
             hoverY = start.Y;
+
+            // seed the writer immediately, otherwise it starts by slamming the
+            // previous engage's position back over the hop
+            pX.store(start.X);
+            pY.store(start.Y);
+            pZ.store(start.Z);
+            vX.store(0.0f);
+            vY.store(0.0f);
+            vZ.store(0.0f);
+
             appliedMode = variables::Local::flyMode;
 
             wPrim.store(prim);
@@ -286,7 +366,19 @@ namespace Fly {
 
         wMode.store(variables::Local::flyMode);
 
-        if (humanoid) SetState(humanoid, kStateFlying);
+        // the game restores can-collide on respawn and on some state changes, so
+        // it is re-asserted on a slow tick against the live character
+        if (++reassertTick >= kReassert) {
+            reassertTick = 0;
+            ClearCollisions(character);
+        }
+
+        // the state pointer read is not free, and the state does not need
+        // refreshing every frame
+        if (++stateTick >= kStateTick) {
+            stateTick = 0;
+            if (humanoid) SetState(humanoid, kStateFlying);
+        }
 
         const float dt = Delta();
 
@@ -295,16 +387,15 @@ namespace Fly {
 
         RBX::Vec3 dir{};
 
-        if (Held('W')) { dir.X += look.X; dir.Z += look.Z; }
-        if (Held('S')) { dir.X -= look.X; dir.Z -= look.Z; }
-        if (Held('D')) { dir.X += right.X; dir.Z += right.Z; }
-        if (Held('A')) { dir.X -= right.X; dir.Z -= right.Z; }
+        if (focused) {
+            if (Held('W')) { dir.X += look.X; dir.Z += look.Z; }
+            if (Held('S')) { dir.X -= look.X; dir.Z -= look.Z; }
+            if (Held('D')) { dir.X += right.X; dir.Z += right.Z; }
+            if (Held('A')) { dir.X -= right.X; dir.Z -= right.Z; }
 
-        const bool up = Held(VK_SPACE);
-        const bool down = Held(VK_LCONTROL);
-
-        if (up) dir.Y += 1.0f;
-        if (down) dir.Y -= 1.0f;
+            if (Held(VK_SPACE)) dir.Y += 1.0f;
+            if (Held(VK_LCONTROL)) dir.Y -= 1.0f;
+        }
 
         const float m = std::sqrt(dir.X * dir.X + dir.Y * dir.Y + dir.Z * dir.Z);
         const float speed = (std::max)(variables::Local::flySpeed, 0.5f);
@@ -316,8 +407,10 @@ namespace Fly {
         }
 
         if (variables::Local::flyMode == M_VELOCITY) {
+            // velocity is rewritten every millisecond, so gravity never gets to
+            // accumulate. a small bias covers the residue between solver ticks
             vX.store(target.X);
-            vY.store(target.Y + Gravity() / 60.0f + 2.0f);
+            vY.store(target.Y + Gravity() / 240.0f);
             vZ.store(target.Z);
             return;
         }

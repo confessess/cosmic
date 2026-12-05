@@ -146,9 +146,8 @@ namespace
 	void restoreOffsets()
 	{
 		for (auto& s : g_offSnap) *s.slot = s.value;
-		Offsets::ClientVersion = Offsets::InstalledVersion;
+		Offsets::ClientVersion = Offsets::BuiltVersion;
 		Offsets::AppliedVersion = Offsets::InstalledVersion;
-		Structs::ClientVersion = Offsets::InstalledVersion;
 		Offsets::RolledBack = false;
 	}
 
@@ -210,6 +209,27 @@ namespace
 	{
 		restoreOffsets();
 
+		// the compiled-in table belongs to exactly this build, so use it directly
+		// instead of requiring a dump on disk. this is what makes the downgrade
+		// target usable on a fresh machine
+		if (tag == Offsets::BuiltVersion) {
+			Offsets::AppliedVersion = tag;
+			Offsets::ClientVersion = tag;
+			Offsets::RolledBack = (tag != Offsets::InstalledVersion);
+
+			Offsets::ResolvedNames.clear();
+			for (auto& e : Offsets::Registry()) Offsets::ResolvedNames.push_back(e.name);
+
+			if (!validate()) {
+				printf("[offsets] %s failed validation (built-in)\n", tag.c_str());
+				return false;
+			}
+
+			printf("[offsets] active build: %s%s\n", tag.c_str(),
+				Offsets::RolledBack ? " (downgraded)" : "");
+			return true;
+		}
+
 		std::string why;
 		if (Offsets::ApplyLocalDump((offsetsDir(tag).string() + "\\"), why) < kMinFields) {
 			printf("[offsets] %s\n", why.c_str());
@@ -218,7 +238,6 @@ namespace
 
 		Offsets::AppliedVersion = tag;
 		Offsets::ClientVersion = tag;
-		Structs::ClientVersion = tag;
 		Offsets::RolledBack = (tag != Offsets::InstalledVersion);
 
 		if (!validate()) {
@@ -288,8 +307,12 @@ namespace
 			auto humanoid = character.FindChildByClass("Humanoid");
 			if (humanoid.Addr == 0) { Sleep(50); continue; }
 
-			if (variables::Local::speedEnabled) RBX::ModifyWalkSpeed(humanoid, variables::Local::walkSpeed);
-			if (variables::Local::jumpEnabled) RBX::ModifyJumpPower(humanoid, variables::Local::jumpPower);
+			// fly zeroes walkspeed in its own 1ms writer, so writing it here too
+			// just made the two rates fight each other
+			if (!variables::Local::flyEnabled) {
+				if (variables::Local::speedEnabled) RBX::ModifyWalkSpeed(humanoid, variables::Local::walkSpeed);
+				if (variables::Local::jumpEnabled) RBX::ModifyJumpPower(humanoid, variables::Local::jumpPower);
+			}
 
 			static bool lastDesyncState = false;
 			if (variables::Local::desyncEnabled != lastDesyncState) {

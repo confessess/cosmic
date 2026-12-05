@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include "math.h"
+#include "offsets.h"
 
 using Vector2 = rbx::vector2_t;
 using Vector3 = rbx::vector3_t;
@@ -9,9 +10,9 @@ using Matrix3x3 = rbx::matrix3_t;
 using UDim2 = rbx::udim2_t;
 using ViewMatrix_t = rbx::matrix4_t;
 
-// trust ud!
 namespace Structs {
-    inline std::string ClientVersion = "version-d584fb6c717a43d9";
+    // Derived, never stored. One version string lives in Offsets::BuiltVersion.
+    inline const std::string& ClientVersion() { return Offsets::ClientVersion; }
 
     struct Humanoid {
         char pad_0[0x20];
@@ -71,6 +72,5 @@ namespace Structs {
         int HumanoidState; // 0x8b8
         char pad_20[0xa3];
         bool IsWalking; // 0x95f
-    }; // sizeof = 960
-
+    };
 }

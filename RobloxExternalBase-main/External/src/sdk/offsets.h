@@ -2,7 +2,14 @@
 #include <cstdint>
 #include <string>
 namespace Offsets {
-    inline std::string ClientVersion = "version-a6be0dc9d0dd480e";
+    // The single source of truth. These compiled-in offsets belong to this one
+    // build, which is also the downgrade target when the installed build has no
+    // offsets. When the table is re-dumped, change this line and nothing else.
+    inline const std::string BuiltVersion = "version-a6be0dc9d0dd480e";
+
+    // Live version. Starts as the built-in one, then follows whatever build
+    // actually got resolved: a local dump, a remote fetch, or a downgrade.
+    inline std::string ClientVersion = BuiltVersion;
 
     namespace AirProperties {
         inline uintptr_t AirDensity = 0x18;

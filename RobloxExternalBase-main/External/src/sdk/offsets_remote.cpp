@@ -105,8 +105,8 @@ namespace {
             if (filled.count(e.name)) Offsets::ResolvedNames.push_back(e.name);
     }
 
-    // Fills anything a source left at zero. theo's dumper reports some of these
-    // as 0x0 when its scan fails; leaving them zero reads a vtable instead.
+    // Fills anything a source left at zero. Some dumpers report these as 0x0
+    // when their scan fails; leaving them zero reads a vtable instead.
     void applyFallbacks(std::unordered_map<std::string, uintptr_t*>& lookup,
         std::unordered_set<std::string>& filled, int& total) {
 
